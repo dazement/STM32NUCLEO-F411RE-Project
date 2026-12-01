@@ -1,0 +1,19 @@
+# STM32CubeIDE 빌드 결과
+Debug/
+Release/
+# 예전 IAR 프로젝트 (CubeIDE 로 전환)
+EWARM/
+# PC
+__pycache__/
+*.pyc
+.DS_Store
+# IAR 생성 때 남은 CMSIS 전체 복사본. CubeIDE(필요한 파일만 복사)는 Device/Include 만 쓰고,
+# 나머지 .c 는 Drivers 소스 경로에 잡혀 빌드를 깨뜨린다
+Drivers/CMSIS/Core/
+Drivers/CMSIS/Core_A/
+Drivers/CMSIS/DAP/
+Drivers/CMSIS/Documentation/
+Drivers/CMSIS/DSP/
+Drivers/CMSIS/NN/
+Drivers/CMSIS/RTOS/
+Drivers/CMSIS/RTOS2/
