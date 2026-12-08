@@ -7,7 +7,8 @@
  * - 부팅은 MX_USART2_UART_Init 처럼 115200, oversampling 16, PCLK1 50 MHz
  * - 플래시: 4 MiB 메모리. NOR 처럼 쓰기는 AND(지우기 없이 쓰면 틀린 값), 64 KB 블록 첫 페이지면 그 블록을 지움
  *   (spi_flash.c 와 같은 규칙). 바쁜 시간은 실제 시계 기준 (페이지 쓰기 / 블록 지우기 / 읽기는 SPI 클럭에 비례)
- * - SPI 클럭: Flash_SetClockDiv(2/4/8). min_div 보다 빠르면(브레드보드 한계 흉내) 읽은 값이 깨진다 */
+ * - SPI 클럭: Flash_SetClockDiv(2/4/8). min_div 보다 빠르면(브레드보드 한계 흉내) 읽은 값이 깨진다
+ * - CRC 장치: 비트 단위로 직접 계산 (PC 의 bmp_link.stm32_crc 와 따로 구현해 서로 확인) */
 #include <string.h>
 #include <time.h>
 #include "main.h"
@@ -16,6 +17,22 @@
 #include "spi_flash.h"
 
 volatile uint8_t gEvent;
+CRC_HandleTypeDef hcrc = { 0xFFFFFFFFu };
+static uint32_t crcMisaligned;
+
+/* Cortex-M 에서 uint32_t* 가 4 B 정렬이 아니면 정의되지 않은 동작 (LDM/LDRD 면 HardFault). PC 에선 그냥 읽히므로 세어서 테스트가 확인 */
+uint32_t HAL_CRC_Accumulate(CRC_HandleTypeDef *h, uint32_t pBuffer[], uint32_t BufferLength)
+{
+  uint32_t i, b;
+
+  if ((uintptr_t)pBuffer & 3u) crcMisaligned++;
+
+  for (i = 0; i < BufferLength; i++) {
+    h->dr ^= pBuffer[i];
+    for (b = 0; b < 32u; b++) h->dr = (h->dr & 0x80000000u) ? (h->dr << 1) ^ 0x04C11DB7u : h->dr << 1;
+  }
+  return h->dr;
+}
 
 static UART_HandleTypeDef huart = { { 115200u, UART_OVERSAMPLING_16 }, HAL_UART_STATE_READY, HAL_UART_STATE_READY };
 static uint32_t lineBaud = 115200u;   /* 실제로 회선에 걸린 baud (HAL_UART_Init 때 정해짐) */
@@ -177,15 +194,18 @@ int sim_step(uint8_t *out, int *did)
 
 const uint8_t *sim_mem(void) { return mem; }
 uint32_t sim_baud(void) { return lineBaud; }
-/* 0 쓰기 횟수, 1 지우기 횟수, 2 잘못된 주소 쓰기, 3 바쁠 때 SPI 클럭 변경 시도 */
+/* 0 쓰기 횟수, 1 지우기 횟수, 2 잘못된 주소 쓰기, 3 바쁠 때 SPI 클럭 변경 시도, 4 정렬 안 된 CRC 버퍼 */
 uint32_t sim_stat(int which)
 {
   switch (which) {
   case 0: return writes;
   case 1: return erases;
   case 2: return badWrites;
-  default: return clockWhileBusy;
+  case 3: return clockWhileBusy;
+  default: return crcMisaligned;
   }
 }
 uint32_t sim_spi_div(void) { return spiDiv; }
+void sim_poke(uint32_t addr, uint8_t v) { mem[addr] = v; }   /* 테스트: 플래시 1 B 변조 */
+uint32_t sim_crc_word(uint32_t w) { CRC_HandleTypeDef h = { 0xFFFFFFFFu }; return HAL_CRC_Accumulate(&h, &w, 1); }
 int sim_flash_busy(void) { return Flash_Busy(); }

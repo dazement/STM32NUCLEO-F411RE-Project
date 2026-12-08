@@ -7,7 +7,7 @@
 #define ACK  0x79u
 #define NACK 0x1Fu
 #define RXDMA_SIZE 512u        /* circular: HT/TC 인터럽트가 256 B 씩 반으로 나눔 = RX 핑퐁 */
-#define Q_SIZE     16384u      /* 2의 거듭제곱. 슬라이딩 윈도우: 262 B 프레임 W 개가 한꺼번에 와도 담음 (W <= 32 → 8.4 KB) */
+#define Q_SIZE     32768u      /* 2의 거듭제곱 (head/tail 은 uint16_t). 슬라이딩 윈도우: 262 B 프레임 W 개가 한꺼번에 와도 담음 (W <= 64 → 16.8 KB) */
 #define FRAME_TIMEOUT_MS 200u
 
 static UART_HandleTypeDef *hu;

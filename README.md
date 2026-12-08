@@ -64,8 +64,10 @@ python3 pc/bmp_link.py /dev/cu.usbmodemXXXX run in.bmp --label 921k-w8   # 측�
 
 `run` 은 upload → gray 를 이어서 하고 다음을 한다.
 - 업로드, 흑백 수신, 전체 걸린 시간과 KiB/s 출력
-- 받은 흑백 BMP 를 PC 에서 같은 식(`bmp_gray.c` 와 같은 계산)으로 만든 기준값과 바이트 단위로 비교 → PASS / FAIL
-- `pc/results/timings.csv` 에 `time, label, baud, spi, window, file, bytes, upload_s, retx, gray_s, total_s, result, note` 한 줄 추가 (통신 실패도 FAIL 로 기록)
+- 받은 흑백 BMP 를 PC 에서 같은 식(`bmp_gray.c` 와 같은 계산)으로 만든 기준값과 바이트 단위로 비교
+- **Flash CRC**: MCU 가 흑백 변환 중 플래시의 원본을 STM32 CRC 장치로 누적해 보낸 값과, PC 가 파일로 같은 계산을 한 값을 비교
+- 둘 다 맞아야 result PASS
+- `pc/results/timings.csv` 에 `time, label, baud, spi, window, file, bytes, upload_s, retx, gray_s, total_s, flash_crc, result, note` 한 줄 추가 (통신 실패도 FAIL 로 기록)
 - 받은 파일은 `pc/results/<이름>_gray.bmp` (`--out` 으로 변경)
 
 - Windows 는 포트 자리에 `COM5` 처럼 쓴다 (장치 관리자 → 포트 → STLink Virtual COM Port).
@@ -106,7 +108,7 @@ cd pc && clang -I../Core/Inc test_bmp_gray.c ../Core/Src/bmp_gray.c -o /tmp/t &&
 
 ```bash
 python3 pc/test_gray_match.py   # 펌웨어 bmp_gray.c 와 run 의 PC 기준값이 같은 바이트인지 (BMP 49개)
-python3 pc/test_link_sim.py     # Go-Back-N, baud/SPI 전환, 블록 지우기: 손실/깨짐/바이트 일부 손실/지연을 넣고 플래시 내용 확인 (약 2분)
+python3 pc/test_link_sim.py     # Go-Back-N, baud/SPI 전환, 블록 지우기, Flash CRC: 손실/깨짐/바이트 일부 손실/지연/플래시 변조 (약 2분)
 ```
 
 `test_link_sim.py` 는 `Core/Src/uart_link.c`, `app.c`, `bmp_gray.c` 를 `pc/sim/` 의 HAL·플래시 대역과 함께
@@ -123,7 +125,7 @@ PC 용 라이브러리로 빌드한다. 플래시 대역은 NOR 처럼 동작하
 | `'0''7'` baud 전환 | `'0' '7' Baud[4] Over8` (Over8 = 0 / 1) | ACK `'7'` (지금 baud 로 보낸 뒤 전환) / NACK `'7'` |
 | `'0''8'` 시작 | `'0' '8' 0x20 0x31 0x00 Addr[4] Size[4]` | ACK 0 |
 | `'0''8'` 데이터 | `'0' '8' idx data[256]` (idx 는 1 부터, 255 다음 0) | ACK idx (누적: idx 까지 다 받음) |
-| `'0''9'` 흑백 요청 | `'0' '9' Addr[4]` | ACK `'9'`, 이어서 `'0' '9' idxH idxL data[256]` 반복 |
+| `'0''9'` 흑백 요청 | `'0' '9' Addr[4] Len[4]` (Len = 업로드한 파일 크기, 0 = 픽셀 끝까지) | ACK `'9'`, `'0' '9' idxH idxL data[256]` 반복, 끝에 `'0' 'C' Crc[4] Len4[4]` |
 
 - ACK = `0x79 idx`, NACK = `0x1F idx`. 주소, 크기, baud 는 빅엔디언.
 - 업로드 중에 `'0''8'` 이 아닌 명령(`'0''0'`, `'0''6'`, `'0''7'`, `'0''9'`)이 오면 PC 가 업로드 도중 사라졌다가 새로 연결한 것으로 보고, 남은 업로드를 버린 뒤 처리한다.
@@ -132,7 +134,7 @@ PC 용 라이브러리로 빌드한다. 플래시 대역은 NOR 처럼 동작하
 ## 동작 방식
 
 ### 업로드 (PC → 플래시)
-- **슬라이딩 윈도우 (Go-Back-N)**: PC 는 ACK 를 기다리지 않고 확인 안 된 프레임을 최대 W 개(`--window`, 기본 8, 1~32)까지 보낸다.
+- **슬라이딩 윈도우 (Go-Back-N)**: PC 는 ACK 를 기다리지 않고 확인 안 된 프레임을 최대 W 개(`--window`, 기본 8, 1~64)까지 보낸다.
   ACK 는 누적이라 ACK idx 를 받으면 idx 까지 확인된 것으로 본다.
   가장 오래된 미확인 프레임이 3초 안에 확인 안 되면 그 프레임부터 다시 보내고, 진전 없이 5번 넘게 그러면 중단한다.
   `--window 1` 은 예전 Stop-and-Wait 와 같다. 시작 프레임은 늘 Stop-and-Wait.
@@ -168,8 +170,19 @@ PC 용 라이브러리로 빌드한다. 플래시 대역은 NOR 처럼 동작하
 - 출력은 8-bit BMP: 헤더 54 B + 256색 회색 팔레트 1024 B. 원본 높이 부호를 그대로 써서 top-down 이미지도 행 순서가 유지된다.
 - 변환 결과는 8 KB 큐에 모았다가 256 B 프레임으로 잘라 보낸다.
 
+### Flash CRC (원본 검증)
+- 흑백 읽기 중 플래시에서 읽은 원본을 **변환 전에** `HAL_CRC_Accumulate` 로 누적한다. 범위는 업로드한 파일 전체 `[Addr, Addr + Len4)`:
+  헤더 54 B → gap(헤더 뒤 ~ 픽셀 시작, 256 B 조각) → 행들 → tail(픽셀 끝 ~ Len4, 256 B 조각), 모두 파일 순서.
+  흑백 변환에 필요 없는 gap/tail 도 CRC 를 위해 읽는다.
+- `Len4` = 파일 크기를 4 의 배수로 올린 값. 그 사이(최대 3 B)는 업로드가 마지막 페이지를 채운 0xFF.
+- STM32F4 CRC 장치: CRC-32 (0x04C11DB7), 초기값 0xFFFFFFFF, 반사/xor 없음, 32 비트 워드를 MSB 먼저.
+  메모리 워드는 리틀엔디언이라 PC 는 파일을 4 B 씩 뒤집어 CRC-32/MPEG-2 로 계산한다 (`bmp_link.stm32_crc`, 워드 `0x12345678` → `0xDF8A8A2B`).
+- 워드는 파일 오프셋 0 기준 4 B 단위다. 픽셀 시작(`bfOffBits`, 보통 54 = 4·13 + 2)이 4 의 배수가 아니므로,
+  행 버퍼를 `off & 3` 만큼 밀어 읽어 파일 오프셋과 메모리 주소의 정렬을 맞추고(행 크기는 4 의 배수라 모든 행이 같은 정렬), 경계에 걸친 바이트만 이어 붙인다.
+  그래서 `HAL_CRC_Accumulate` 에는 늘 4 B 정렬 포인터가 들어간다 (`test_link_sim.py` 가 확인).
+
 ### UART
-- 수신: `HAL_UARTEx_ReceiveToIdle_DMA` 를 512 B circular 로 건다. HT / TC / IDLE 이벤트마다 새 바이트를 16 KB 원형 큐로 옮긴다 (윈도우 32 프레임 = 8.4 KB).
+- 수신: `HAL_UARTEx_ReceiveToIdle_DMA` 를 512 B circular 로 건다. HT / TC / IDLE 이벤트마다 새 바이트를 32 KB 원형 큐로 옮긴다 (윈도우 64 프레임 = 16.8 KB).
 - 송신: 264 B 버퍼 2개 핑퐁. 하나를 DMA 가 보내는 동안 다른 하나를 채운다.
 - UART 오류(ORE/FE/NE)로 수신이 멈추면 다시 시작한다. 잃은 바이트는 PC 재전송으로 복구된다.
 - 프레임이 200 ms 넘게 끊기면(바이트 일부가 사라진 경우) **RX 큐만 비운다**. 업로드 상태는 그대로라, PC 가 시간 초과 뒤 확인된 다음 프레임부터 다시 보내면 이어진다.
@@ -178,6 +191,27 @@ PC 용 라이브러리로 빌드한다. 플래시 대역은 NOR 처럼 동작하
 
 ### 메인 루프
 할 일이 없으면 `__WFI()` 로 다음 인터럽트까지 잔다.
+
+### RAM 사용량
+
+`arm-none-eabi-gcc -Os` 빌드 (`arm-none-eabi-size -A`, `nm --size-sort`), STM32F411RE RAM 128 KiB:
+
+| 항목 | 크기 |
+|---|---|
+| `.data` | 12 B |
+| `.bss` | 59,900 B |
+| 힙 + 스택 최소 (`_Min_Heap_Size` 0x200 + `_Min_Stack_Size` 0x400) | 1,536 B |
+| **합계** | **61,448 B (60.0 KiB, 47 %)** — 남는 약 67 KiB 는 스택이 아래로 자랄 수 있는 자리 |
+
+큰 버퍼:
+
+| 버퍼 | 크기 | 용도 |
+|---|---|---|
+| `rxQ` (uart_link.c) | 32,772 B | UART 수신 원형 큐 (window 64 = 16.8 KB) |
+| `row` (app.c) | 12,304 B | 흑백 행 버퍼 2 개 × (4 + 6144 + 4) |
+| `gq` (app.c) | 8,192 B | 흑백 송신 큐 |
+| `page` (app.c) | 4,160 B | 업로드 페이지 링 16 × 260 |
+| `txBuf` / `rxDma` / `aux` / `frm` | 528 / 512 / 264 / 262 B | TX 핑퐁, RX DMA circular, CRC gap/tail 조각, 프레임 한 개 |
 
 ## 지원 범위와 제한
 

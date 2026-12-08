@@ -20,6 +20,11 @@ typedef struct {
   uint32_t gState, RxState;
 } UART_HandleTypeDef;
 
+/* CRC 장치: CRC-32 (0x04C11DB7), 초기값 0xFFFFFFFF, 32 비트 워드 MSB 먼저 */
+typedef struct { uint32_t dr; } CRC_HandleTypeDef;
+#define __HAL_CRC_DR_RESET(h) ((h)->dr = 0xFFFFFFFFu)
+uint32_t HAL_CRC_Accumulate(CRC_HandleTypeDef *hcrc, uint32_t pBuffer[], uint32_t BufferLength);
+
 uint32_t HAL_GetTick(void);
 uint32_t HAL_RCC_GetPCLK1Freq(void);
 HAL_StatusTypeDef HAL_UART_Init(UART_HandleTypeDef *huart);

@@ -9,6 +9,7 @@
   python3 bmp_link.py test                                    # 보드 없이 자체 점검
 
 run 결과는 pc/results/timings.csv 에 한 줄씩 쌓이고, 받은 흑백 BMP 는 pc/results/<이름>_gray.bmp.
+run 은 흑백 결과와 함께 MCU 가 플래시에서 계산한 원본 CRC(STM32 CRC 장치)도 파일과 비교한다 (Flash CRC).
 
 baud: 보드는 115200 으로 부팅한다. 모든 명령은 115200 으로 연결을 확인한 뒤 '0''7' 로 --baud(기본 921600)로
 바꾸고, 끝나면 115200 으로 되돌린다. 2 Mbaud 등은 --over8 (USART oversampling 8) 로도 쓸 수 있다.
@@ -18,6 +19,7 @@ Windows 는 PORT 자리에 COM5 처럼 (장치 관리자 → 포트 → STLink V
 pip3 install pyserial 필요 (test 는 불필요).
 """
 import argparse
+import array
 import contextlib
 import csv
 import datetime
@@ -26,6 +28,7 @@ import os
 import sys
 import tempfile
 import time
+import zlib
 
 STX, ETX, ACK, NACK = 0x02, 0x03, 0x79, 0x1F
 PAGE = 256
@@ -39,9 +42,9 @@ FLASH_BLOCK = 0x10000                                # 64 KB: 펌웨어가 블�
 SPI_DIV = {6.25: 8, 12.5: 4, 25.0: 2}                # SPI2 = PCLK1 50 MHz / div
 BOOT_SPI = 6.25
 JEDEC = b'\xef\x40\x16'                             # W25Q32
-WINDOW_MAX = 32                                      # 펌웨어 RX 큐 16 KB 에 262 B 프레임 32 개(8.4 KB)는 넉넉히 들어감
+WINDOW_MAX = 64                                      # 펌웨어 RX 큐 32 KB 에 262 B 프레임 64 개(16.8 KB)는 넉넉히 들어감
 RESULTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'results')
-CSV_FIELDS = ['time', 'label', 'baud', 'spi', 'window', 'file', 'bytes', 'upload_s', 'retx', 'gray_s', 'total_s', 'result', 'note']
+CSV_FIELDS = ['time', 'label', 'baud', 'spi', 'window', 'file', 'bytes', 'upload_s', 'retx', 'gray_s', 'total_s', 'flash_crc', 'result', 'note']
 
 
 class LinkError(Exception):
@@ -80,7 +83,7 @@ def read_frame(port, timeout):
             if ch is None:
                 return None
             head += ch
-            n = {ord('0'): 5, ord('9'): 4 + PAGE}.get(ch[0])   # '0''0' id[3] / '0''9' idxH idxL data[256]
+            n = {ord('0'): 5, ord('9'): 4 + PAGE, ord('C'): 10}.get(ch[0])   # '0''0' id[3] / '0''9' idxH idxL data[256] / '0''C' Crc[4] Len4[4]
             if n is None:
                 continue
         else:
@@ -261,10 +264,11 @@ def upload(port, data, addr, window=8, timeout=3.0, tries=5):
     return time.perf_counter() - t, retx
 
 
-def gray_recv(port, addr):
-    """플래시 addr 의 BMP 를 MCU 가 흑백으로 바꿔 보낸 바이트 (bfSize 만큼)."""
+def gray_recv(port, addr, length=0):
+    """플래시 addr 의 BMP 를 MCU 가 흑백으로 바꿔 보낸 바이트 (bfSize 만큼)와, 이어서 오는 원본 CRC.
+    length = 업로드한 파일 크기 (0 = 픽셀 데이터 끝까지). 반환: (흑백 바이트, crc, CRC 범위 바이트 수)"""
     port.reset_input_buffer()
-    port.write(frame(b'09' + addr.to_bytes(4, 'big')))
+    port.write(frame(b'09' + addr.to_bytes(4, 'big') + length.to_bytes(4, 'big')))
     if not wait_ack(port, ord('9'), 2.0):
         raise LinkError('gray 요청 ACK 없음')
     buf, total, idx, t = bytearray(), None, 0, time.perf_counter()
@@ -287,13 +291,45 @@ def gray_recv(port, addr):
         if idx % 256 == 0:
             print(f'\r{len(buf) >> 10} / {total >> 10} KiB  {time.perf_counter() - t:.0f} s', end='', flush=True)
     print()
-    return bytes(buf[:total])
+    while True:                                      # 흑백 다음: '0''C' Crc[4] Len4[4]
+        p = read_frame(port, 2.0)
+        if p is None:
+            raise LinkError('Flash CRC 프레임 없음')
+        if p[0] == NACK:
+            raise LinkError('MCU NACK (CRC 읽기 중 플래시 오류)')
+        if p[:2] == b'0C':
+            return bytes(buf[:total]), int.from_bytes(p[2:6], 'big'), int.from_bytes(p[6:10], 'big')
 
 
 def gray(port, out, addr):
-    data = gray_recv(port, addr)
+    data, crc, n = gray_recv(port, addr)
     open(out, 'wb').write(data)
-    print(f'{out} 저장 ({len(data)} B)')
+    print(f'{out} 저장 ({len(data)} B), Flash CRC {crc:08x} (플래시 {addr:#x} 부터 {n} B)')
+
+
+# ---------- Flash CRC: STM32 CRC 장치와 같은 계산 ----------
+_REV8 = bytes(int(f'{i:08b}'[::-1], 2) for i in range(256))
+
+
+def crc32_mpeg2(data):
+    """CRC-32/MPEG-2: poly 0x04C11DB7, init 0xFFFFFFFF, 반사 없음, xorout 없음.
+    zlib.crc32(반사형) 에 비트 뒤집은 바이트를 넣고 결과를 뒤집으면 같다 (빠름)."""
+    r = zlib.crc32(data.translate(_REV8)) ^ 0xFFFFFFFF
+    return int(f'{r:032b}'[::-1], 2)
+
+
+def stm32_crc(data):
+    """STM32F4 CRC 장치: 32 비트 워드를 MSB 먼저. 메모리 워드는 리틀엔디언이라 4 B 마다 뒤집어 MPEG-2."""
+    assert len(data) % 4 == 0
+    a = array.array('I', data) if array.array('I').itemsize == 4 else array.array('L', data)
+    a.byteswap()
+    return crc32_mpeg2(a.tobytes())
+
+
+def flash_crc(file_bytes):
+    """업로드한 파일에 대해 MCU 가 보내야 할 CRC: 4 의 배수로 올리고 그 사이는 0xFF (업로드가 마지막 페이지를 0xFF 로 채움)."""
+    pad = -len(file_bytes) % 4
+    return stm32_crc(file_bytes + b'\xff' * pad), len(file_bytes) + pad
 
 
 # ---------- 검증: 펌웨어 bmp_gray.c 와 같은 계산을 PC 에서 ----------
@@ -371,16 +407,23 @@ def run(port, path, addr, baud, label, out, csv_path, window=8, timeout=3.0, spi
     si = bmp_info(data)[4]
     if si > ROW_MAX:
         raise ValueError(f'한 행 {si} B > 펌웨어 한도 {ROW_MAX} B (폭 2048 px)')
+    want_crc, want_n = flash_crc(data)
     t_up = t_gray = retx = None
-    ok, note = False, ''
+    ok, note, crc_res, crc_note = False, '', '-', ''
     t0 = time.perf_counter()
     try:
         t_up, retx = upload(port, data, addr, window, timeout)
         t = time.perf_counter()
-        got = gray_recv(port, addr)
+        got, crc, n = gray_recv(port, addr, len(data))
         t_gray = time.perf_counter() - t
         open(out, 'wb').write(got)
         ok, note = compare(got, ref)
+        crc_ok = crc == want_crc and n == want_n
+        crc_res = 'PASS' if crc_ok else 'FAIL'
+        crc_note = f'MCU {crc:08x} / PC {want_crc:08x}, {n} B' + ('' if n == want_n else f' (기대 {want_n} B)')
+        if not crc_ok:
+            note = (note + '; ' if note else '') + f'Flash CRC 다름 ({crc_note})'
+        ok = ok and crc_ok
     except LinkError as e:
         note = str(e)
     total = time.perf_counter() - t0
@@ -392,9 +435,10 @@ def run(port, path, addr, baud, label, out, csv_path, window=8, timeout=3.0, spi
     print(f'upload : {fmt(t_up)} s{rate(len(data), t_up)}' + ('' if retx is None else f'  재전송 {retx}'))
     print(f'gray   : {fmt(t_gray)} s{rate(len(ref), t_gray)}')
     print(f'total  : {total:.2f} s')
+    print(f'flash  : CRC {crc_res}' + (f'  ({crc_note})' if crc_note else ''))
     print(f'result : {result}' + (f'  {note}' if note else f'  ({out} == PC 기준값, {len(ref)} B)'))
     log_csv(csv_path, [datetime.datetime.now().isoformat(timespec='seconds'), label, baud, f'{spi:g}', window, os.path.basename(path),
-                       len(data), fmt(t_up), '-' if retx is None else retx, fmt(t_gray), f'{total:.2f}', result, note])
+                       len(data), fmt(t_up), '-' if retx is None else retx, fmt(t_gray), f'{total:.2f}', crc_res, result, note])
     print(f'기록: {csv_path}')
     return ok
 
@@ -417,6 +461,11 @@ def selftest():
         assert False, 'NACK 는 중단해야 함'
     except LinkError:
         pass
+
+    # CRC: CRC-32/MPEG-2 확인값, STM32 CRC 장치에 워드 0x12345678 하나 → 0xDF8A8A2B (ST 예제 값)
+    assert crc32_mpeg2(b'123456789') == 0x0376E6E7
+    assert stm32_crc((0x12345678).to_bytes(4, 'little')) == 0xDF8A8A2B
+    assert flash_crc(b'\x01\x02\x03\x04\x05') == (stm32_crc(b'\x01\x02\x03\x04\x05\xff\xff\xff'), 8)
 
     # 흑백 기준값: test_bmp_gray.c 와 같은 픽셀 (흰색, 빨강, 파랑) → 255, 77, 29 + 패딩 0
     b = make_bmp(3, -2, bytes([255, 255, 255, 0, 0, 255, 255, 0, 0]) * 2)
@@ -442,36 +491,39 @@ def selftest():
             assert run(FakeMcu(), src, 0, 115200, 'ok', out, log)
             assert not run(FakeMcu(corrupt=True), src, 0, 115200, 'bad', out, log)
             assert not run(FakeMcu(nack=True), src, 0, 115200, 'nack', out, log)
-        assert open(out, 'rb').read()[GRAY_HDR:] != gray_reference(make_bmp(41, 7, px))[GRAY_HDR:]   # 마지막은 corrupt 결과
+            assert not run(FakeMcu(crc_bad=True), src, 0, 115200, 'crc', out, log)
+        assert open(out, 'rb').read() == gray_reference(make_bmp(41, 7, px))   # 마지막(crc_bad)은 흑백은 맞음
         rows = list(csv.reader(open(log, encoding='utf-8')))
-        assert rows[0] == CSV_FIELDS and [r[1] for r in rows[1:]] == ['ok', 'bad', 'nack']
-        assert [r[11] for r in rows[1:]] == ['PASS', 'FAIL', 'FAIL'] and rows[3][12].startswith('MCU NACK')
+        assert rows[0] == CSV_FIELDS and [r[1] for r in rows[1:]] == ['ok', 'bad', 'nack', 'crc']
+        assert [r[12] for r in rows[1:]] == ['PASS', 'FAIL', 'FAIL', 'FAIL'] and rows[3][13].startswith('MCU NACK')
+        assert [r[11] for r in rows[1:]] == ['PASS', 'PASS', '-', 'FAIL'] and 'Flash CRC' in rows[4][13]
         assert rows[1][9] != '-' and rows[3][9] == '-' and rows[1][4] == '8' and rows[1][8] == '0' and rows[1][3] == '6.25'
     print('self-test OK')
 
 
-def make_bmp(w, h, px):
-    """24-bit BMP. px = 행마다 B,G,R * w (패딩 없이), 행 순서는 파일 순서."""
+def make_bmp(w, h, px, gap=b'', tail=b''):
+    """24-bit BMP. px = 행마다 B,G,R * w (패딩 없이), 행 순서는 파일 순서.
+    gap = 헤더 54 B 와 픽셀 사이 바이트 (bfOffBits 가 그만큼 커짐), tail = 픽셀 뒤 남는 바이트."""
     si = (w * 3 + 3) & ~3
     rows = b''.join(px[r * 3 * w:(r + 1) * 3 * w].ljust(si, b'\0') for r in range(abs(h)))
     hdr = bytearray(BMP_HDR)
     hdr[0:2] = b'BM'
-    hdr[2:6] = (BMP_HDR + len(rows)).to_bytes(4, 'little')
-    hdr[10:14] = BMP_HDR.to_bytes(4, 'little')
+    hdr[2:6] = (BMP_HDR + len(gap) + len(rows) + len(tail)).to_bytes(4, 'little')
+    hdr[10:14] = (BMP_HDR + len(gap)).to_bytes(4, 'little')
     hdr[14:18] = (40).to_bytes(4, 'little')
     hdr[18:22] = w.to_bytes(4, 'little')
     hdr[22:26] = h.to_bytes(4, 'little', signed=True)
     hdr[26], hdr[28] = 1, 24
-    return bytes(hdr) + rows
+    return bytes(hdr) + gap + rows + tail
 
 
 class FakeMcu:
     """펌웨어 프로토콜(Ch8 업로드, Ch9 흑백)을 흉내 내는 가짜 포트. 변환은 gray_reference 로 하므로
-    통신/시간/CSV 경로를 확인하는 용도. corrupt 는 픽셀 1 B 를 틀리게, nack 은 gray 요청을 거부."""
+    통신/시간/CSV 경로를 확인하는 용도. corrupt 는 픽셀 1 B 를 틀리게, nack 은 gray 요청을 거부, crc_bad 는 CRC 를 틀리게."""
 
-    def __init__(self, corrupt=False, nack=False):
+    def __init__(self, corrupt=False, nack=False, crc_bad=False):
         self.flash, self.rx, self.dl = bytearray(b'\xff' * 0x10000), bytearray(), None
-        self.corrupt, self.nack = corrupt, nack
+        self.corrupt, self.nack, self.crc_bad = corrupt, nack, crc_bad
 
     def reset_input_buffer(self):
         self.rx.clear()
@@ -509,6 +561,9 @@ class FakeMcu:
             self.rx += frame(bytes([ACK, ord('9')]))
             for k in range(0, len(g), PAGE):
                 self.rx += frame(b'09' + (k // PAGE).to_bytes(2, 'big') + bytes(g[k:k + PAGE]).ljust(PAGE, b'\0'))
+            n4 = (int.from_bytes(p[6:10], 'big') + 3) & ~3
+            crc = stm32_crc(bytes(self.flash[a:a + n4])) ^ int(self.crc_bad)
+            self.rx += frame(b'0C' + crc.to_bytes(4, 'big') + n4.to_bytes(4, 'big'))
 
 
 def command(a, port):

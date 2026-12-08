@@ -7,6 +7,9 @@
 
 #define ROW_MAX    6144u       /* shortcut: 24-bit 한 행 6144 B(폭 2048 px)까지만. 더 넓은 이미지는 행을 나눠 읽도록 바꿀 것 */
 #define GQ_SIZE    8192u       /* 2의 거듭제곱: 회색 헤더 1078 B + 행 여러 개 */
+#define AUX_MAX    256u        /* 헤더 뒤 ~ 픽셀 시작(gap), 픽셀 끝 ~ 파일 끝(tail) 을 CRC 용으로 읽는 조각 크기 */
+
+extern CRC_HandleTypeDef hcrc;
 #define PAGE_RING  16u         /* 2의 거듭제곱: 받은 페이지를 플래시에 쓰기 전까지 담는 링 (블록 지우는 동안 PC 윈도우를 받아 둠) */
 
 /* linger: 업로드가 끝난 뒤에도 마지막 번호(pre)를 기억. 마지막 ACK 가 사라져 PC 가 마지막 프레임을 다시 보내면 ACK 만 다시 */
@@ -16,8 +19,15 @@ static uint32_t pageAddr[PAGE_RING];
 static uint8_t pageFull[PAGE_RING], pageW, pageR, pageWriting;
 
 enum { RB_IDLE, RB_HDR, RB_ROWS };
-static struct { uint8_t state, reading; uint16_t idx; uint32_t base, next, conv; BmpInfo bi; } rb;
-static uint8_t row[2][FLASH_HDR + ROW_MAX];
+/* reading: 0 없음, 1 행, 2 aux 조각. pos = CRC 에 넣은 바이트 수(= 파일 오프셋), len4 = CRC 범위(4 의 배수) */
+static struct { uint8_t state, reading; uint16_t idx; uint32_t base, next, conv, pos, len4, auxLen, crc; BmpInfo bi; } rb;
+/* 행 버퍼: 파일 오프셋과 메모리 주소의 4 B 정렬을 맞추려고 (off & 3) 만큼 밀어서 읽는다 → 최대 +3.
+ * 한 행 크기를 4 의 배수(+4)로 해야 row[1] 도 4 B 정렬에서 시작한다 (+3 이면 row[1] 이 어긋남) */
+#define ROW_BUF (FLASH_HDR + ROW_MAX + 4u)
+_Static_assert(ROW_BUF % 4u == 0u, "row[1] must stay 4-byte aligned");
+static uint8_t row[2][ROW_BUF] __attribute__((aligned(4)));
+static uint8_t aux[FLASH_HDR + AUX_MAX + 4u] __attribute__((aligned(4)));
+static union { uint32_t w; uint8_t b[4]; } crcCarry;   /* 4 B 를 못 채운 앞/뒤 조각 (리틀엔디언 = 메모리 워드 그대로) */
 static uint8_t rowState[2];   /* 0 비었음, 1 DMA 읽는 중, 2 변환 대기 */
 static uint8_t gq[GQ_SIZE];
 static uint32_t gqHead, gqTail;
@@ -155,20 +165,62 @@ static uint8_t DlStep(void)
   return 0;
 }
 
-/* ---------- Ch9: 플래시 → 흑백 변환 → PC ---------- */
+/* ---------- Ch9: 플래시 → 흑백 변환 → PC, 원본 CRC ----------
+ * 요청 '0''9' Addr[4] Len[4]. Len = 업로드한 파일 크기 (0 = 픽셀 데이터 끝까지).
+ * 흑백 프레임들 뒤에 '0''C' Crc[4] Len4[4]: 플래시의 [Addr, Addr + Len4) 를 STM32 CRC 장치로 계산한 값.
+ * Len4 = Len 을 4 의 배수로 올림. 그 사이(최대 3 B)는 업로드가 마지막 페이지를 0xFF 로 채워 둔 자리.
+ * CRC 는 파일 오프셋 0 부터 4 B 씩 (리틀엔디언 워드) → CRC-32/MPEG-2 를 워드마다 바이트 뒤집어 한 것과 같다.
+ * 범위: 헤더 54 B → gap(헤더 뒤 ~ 픽셀 시작) → 행들 → tail(픽셀 끝 ~ Len4), 모두 파일 순서로 읽으면서 누적 */
 static void GqPut(const uint8_t *p, uint32_t n)
 {
   while (n--) gq[gqHead++ & (GQ_SIZE - 1u)] = *p++;
 }
 
+/* p 의 주소 정렬(& 3)이 rb.pos 의 정렬과 같아야 한다. 경계에 걸친 바이트는 crcCarry 로 이어 붙인다 */
+static void CrcFeed(const uint8_t *p, uint32_t n)
+{
+  while (n && (rb.pos & 3u)) {
+    crcCarry.b[rb.pos & 3u] = *p++;
+    rb.pos++;
+    n--;
+    if ((rb.pos & 3u) == 0u) rb.crc = HAL_CRC_Accumulate(&hcrc, &crcCarry.w, 1);
+  }
+  if (n >= 4u) {                             /* 여기서 p 는 4 B 정렬 */
+    rb.crc = HAL_CRC_Accumulate(&hcrc, (uint32_t *)(uintptr_t)p, n / 4u);
+    p += n & ~3u;
+    rb.pos += n & ~3u;
+    n &= 3u;
+  }
+  while (n--) crcCarry.b[rb.pos++ & 3u] = *p++;   /* 다음 조각이 이어서 채움 */
+}
+
+static void RbFail(void)
+{
+  rb.state = RB_IDLE;
+  Link_Nack('9');
+}
+
 static uint8_t Ch9Func(const uint8_t *f)
 {
+  uint32_t len = Be32(f + 7);
+
   NewSession();
   if (rb.state || idPending) { Link_Nack('9'); return 1; }
   if (Flash_Busy()) return 0;
   rb.base = Be32(f + 3);
-  if (rb.base > FLASH_BYTES - BMP_HDR || Flash_Read(rb.base, row[0], BMP_HDR) != HAL_OK) { Link_Nack('9'); return 1; }
+  if (rb.base > FLASH_BYTES - BMP_HDR || len > FLASH_BYTES - rb.base - 3u || (len && len < BMP_HDR)
+      || Flash_Read(rb.base, row[0], BMP_HDR) != HAL_OK) { Link_Nack('9'); return 1; }
+  rb.len4 = (len + 3u) & ~3u;                /* 0 이면 헤더를 읽은 뒤 픽셀 끝으로 정함 */
   rb.state = RB_HDR;
+  return 1;
+}
+
+/* 다음 aux 조각(gap 또는 tail) 읽기 시작: [pos, end) 에서 최대 AUX_MAX */
+static uint8_t AuxRead(uint32_t end)
+{
+  rb.auxLen = end - rb.pos < AUX_MAX ? end - rb.pos : AUX_MAX;
+  if (Flash_Read(rb.base + rb.pos, aux + (rb.pos & 3u), (uint16_t)rb.auxLen) != HAL_OK) return 0;
+  rb.reading = 2;
   return 1;
 }
 
@@ -177,15 +229,21 @@ static uint8_t RbStep(void)
   uint8_t did = 0, *f, *p;
   uint16_t i;
 
+  uint64_t dataEnd;
+  uint32_t k;
+
   if (rb.state == RB_HDR) {
     if (Flash_Busy() || !Link_TxAlloc()) return 0;
     rb.state = RB_IDLE;
-    if (Flash_Error() || Bmp_Parse(row[0] + FLASH_HDR, &rb.bi) != 0 || rb.bi.strideIn > ROW_MAX
-        || rb.bi.off + (uint64_t)rb.bi.strideIn * rb.bi.rows > FLASH_BYTES - rb.base) {
-      Link_Nack('9');
-      return 1;
-    }
+    if (Flash_Error() || Bmp_Parse(row[0] + FLASH_HDR, &rb.bi) != 0 || rb.bi.strideIn > ROW_MAX) { Link_Nack('9'); return 1; }
+    dataEnd = (uint64_t)rb.bi.off + rb.bi.strideIn * rb.bi.rows;   /* off 는 파일 값이라 64 비트로 */
+    if (rb.len4 == 0u) rb.len4 = dataEnd > FLASH_BYTES ? FLASH_BYTES + 4u : ((uint32_t)dataEnd + 3u) & ~3u;   /* 범위 밖이면 아래에서 NACK */
+    /* 행 크기가 4 의 배수여야 모든 행이 같은 정렬(off & 3)로 시작해 CRC 워드를 행 버퍼에서 바로 넣을 수 있다 */
+    if ((rb.bi.strideIn & 3u) || dataEnd > rb.len4 || rb.len4 > FLASH_BYTES - rb.base) { Link_Nack('9'); return 1; }
     Link_Ack('9');
+    __HAL_CRC_DR_RESET(&hcrc);
+    rb.pos = 0;
+    CrcFeed(row[0] + FLASH_HDR, BMP_HDR);    /* 헤더 54 B (row[0] 은 정렬, 오프셋 0) */
     Bmp_GrayHeader(&rb.bi, row[1]);   /* row[1] 은 아직 비어 있으니 헤더 조립 자리로 씀 */
     gqHead = gqTail = 0;
     GqPut(row[1], GRAY_HDR);
@@ -198,25 +256,37 @@ static uint8_t RbStep(void)
   }
   if (rb.state != RB_ROWS) return 0;
 
-  if (rb.reading && !Flash_Busy()) {                           /* 한 행 DMA 읽기 끝 */
-    if (Flash_Error()) { rb.state = RB_IDLE; Link_Nack('9'); return 1; }
-    rowState[(rb.next - 1u) & 1u] = 2;
+  k = rb.bi.off & 3u;                                          /* 모든 행의 파일 오프셋 정렬 */
+  if (rb.reading && !Flash_Busy()) {                           /* DMA 읽기 끝: 변환 전에 원본을 CRC 에 */
+    if (Flash_Error()) { RbFail(); return 1; }
+    if (rb.reading == 1u) {
+      CrcFeed(row[(rb.next - 1u) & 1u] + k + FLASH_HDR, rb.bi.strideIn);
+      rowState[(rb.next - 1u) & 1u] = 2;
+    } else {
+      CrcFeed(aux + (rb.pos & 3u) + FLASH_HDR, rb.auxLen);
+    }
     rb.reading = 0;
     did = 1;
   }
-  if (!rb.reading && rb.next < rb.bi.rows && rowState[rb.next & 1u] == 0u) {   /* 다음 행을 다른 버퍼로 읽기 시작 */
-    if (Flash_Read(rb.base + rb.bi.off + rb.next * rb.bi.strideIn, row[rb.next & 1u], (uint16_t)rb.bi.strideIn) != HAL_OK) {
-      rb.state = RB_IDLE;
-      Link_Nack('9');
-      return 1;
+  if (!rb.reading) {                                           /* 다음 읽기: gap → 행(다른 버퍼로) → tail */
+    if (rb.pos < rb.bi.off) {
+      if (!AuxRead(rb.bi.off)) { RbFail(); return 1; }
+      did = 1;
+    } else if (rb.next < rb.bi.rows) {
+      if (rowState[rb.next & 1u] == 0u) {
+        if (Flash_Read(rb.base + rb.pos, row[rb.next & 1u] + k, (uint16_t)rb.bi.strideIn) != HAL_OK) { RbFail(); return 1; }
+        rowState[rb.next & 1u] = 1;
+        rb.reading = 1;
+        rb.next++;
+        did = 1;
+      }
+    } else if (rb.pos < rb.len4) {
+      if (!AuxRead(rb.len4)) { RbFail(); return 1; }
+      did = 1;
     }
-    rowState[rb.next & 1u] = 1;
-    rb.reading = 1;
-    rb.next++;
-    did = 1;
   }
   if (rb.conv < rb.bi.rows && rowState[rb.conv & 1u] == 2u && GQ_SIZE - (gqHead - gqTail) >= rb.bi.strideOut) {
-    p = row[rb.conv & 1u] + FLASH_HDR;                         /* DMA 가 다음 행을 읽는 동안 이 행을 변환 */
+    p = row[rb.conv & 1u] + k + FLASH_HDR;                     /* DMA 가 다음 행을 읽는 동안 이 행을 변환 */
     Bmp_GrayRow(p, rb.bi.w, rb.bi.strideOut);
     GqPut(p, rb.bi.strideOut);
     rowState[rb.conv & 1u] = 0;
@@ -234,7 +304,16 @@ static uint8_t RbStep(void)
     rb.idx++;
     did = 1;
   }
-  if (rb.conv == rb.bi.rows && gqHead == gqTail) { rb.state = RB_IDLE; did = 1; }
+  /* 흑백을 다 보냈고 CRC 범위도 다 읽었으면 '0''C' Crc[4] Len4[4] */
+  if (rb.conv == rb.bi.rows && gqHead == gqTail && !rb.reading && rb.pos == rb.len4 && (f = Link_TxAlloc()) != NULL) {
+    f[1] = '0';
+    f[2] = 'C';
+    f[3] = (uint8_t)(rb.crc >> 24); f[4] = (uint8_t)(rb.crc >> 16); f[5] = (uint8_t)(rb.crc >> 8); f[6] = (uint8_t)rb.crc;
+    f[7] = (uint8_t)(rb.len4 >> 24); f[8] = (uint8_t)(rb.len4 >> 16); f[9] = (uint8_t)(rb.len4 >> 8); f[10] = (uint8_t)rb.len4;
+    Link_TxFrame(f, 10);
+    rb.state = RB_IDLE;
+    did = 1;
+  }
   return did;
 }
 
@@ -273,7 +352,7 @@ uint16_t App_FrameLen(const uint8_t *h, uint16_t n)
     if (n < LINK_PEEK) return LINK_LEN_MORE;
     if (IsStart(h)) return 16u;
     return (dl.active || IsLastDup(h)) ? LINK_FRAME_MAX : 16u;
-  case '9': return 9u;                                 /* STX '0''9' Addr[4] ETX CHK */
+  case '9': return 13u;                                /* STX '0''9' Addr[4] Len[4] ETX CHK */
   default:  return 0u;
   }
 }

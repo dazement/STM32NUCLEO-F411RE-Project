@@ -4,7 +4,8 @@
 펌웨어 C 코드를 HAL/플래시 대역(pc/sim)과 함께 공유 라이브러리로 빌드하고, 가짜 시리얼로 이어서
 프레임 손실, 깨진 바이트, 일부 바이트 손실(프레임이 짧아짐), 지연(PC 시간 초과보다 긴 것 포함)을 넣은 채
 upload → gray 를 돌린다. baud 전환('0''7')도: PC 와 MCU 의 baud 가 다르면 바이트가 깨진다.
-64 KB 블록 지우기 경계, 지우는 동안 프레임 대기, SPI 클럭 변경('0''6')과 배선 한계(빠른 클럭에서 읽기 깨짐)도 본다.
+64 KB 블록 지우기 경계, 지우는 동안 프레임 대기, SPI 클럭 변경('0''6')과 배선 한계(빠른 클럭에서 읽기 깨짐),
+흑백 읽기 중 누적하는 Flash CRC(일치 / 플래시 1 B 변조 → 불일치)도 본다.
 확인: 업로드가 끝나면 플래시 내용 == 파일, 흑백 결과 == gray_reference.
 
   python3 pc/test_link_sim.py            # cc(clang/gcc) 필요, 약 2분
@@ -51,6 +52,7 @@ class Mcu:
         self.c.sim_stat.restype = ctypes.c_uint32
         self.c.sim_baud.restype = ctypes.c_uint32
         self.c.sim_spi_div.restype = ctypes.c_uint32
+        self.c.sim_crc_word.restype = ctypes.c_uint32
         assert self.c.sim_init(page_us, erase_us, min_div) == 0
         self.out = ctypes.create_string_buffer(512)
         self.did = ctypes.c_int()
@@ -74,6 +76,9 @@ class Mcu:
 
     def spi_div(self):
         return self.c.sim_spi_div()
+
+    def poke(self, addr, v):
+        self.c.sim_poke(addr, v)
 
     def busy(self):
         return bool(self.c.sim_flash_busy())
@@ -215,7 +220,7 @@ def main():
             return mcu, port, retx, s
 
         # 1) 손실 없음: window 1/4/8/16/32 모두 재전송 0
-        for win in (1, 4, 8, 16, 32):
+        for win in (1, 4, 8, 16, 32, 64):
             _, _, retx, _ = case(f'clean w{win}', big, 0x20000, win)
             assert retx == 0, f'손실 없는데 재전송 {retx}'
 
@@ -223,6 +228,8 @@ def main():
         for win in (1, 4, 8, 16):
             _, _, retx, s = case(f'drop10% w{win}', big, 0x20000, win, drop=0.10)
             assert retx > 0 and s.get('tx_drop') and s.get('rx_drop')
+        _, _, retx, s = case('drop5% w64', big, 0x20000, 64, drop=0.05)
+        assert retx > 0
         case('corrupt8% w8', big, 0x20000, 8, corrupt=0.08)
         case('burst w8', big, 0x20000, 8, drop=0.03, burst=4)
 
@@ -335,9 +342,9 @@ def main():
         open(src, 'wb').write(bmp)
         real_recv = L.gray_recv
 
-        def recv_clean(p, a):                        # MCU→PC 흑백은 재전송이 없으니(README 제한) 이 구간은 손실 없이
+        def recv_clean(p, a, length=0):              # MCU→PC 흑백은 재전송이 없으니(README 제한) 이 구간은 손실 없이
             p.clean()
-            return real_recv(p, a)
+            return real_recv(p, a, length)
         L.gray_recv = recv_clean
         try:
             with contextlib.redirect_stdout(io.StringIO()):
@@ -346,7 +353,7 @@ def main():
             L.gray_recv = real_recv
         assert ok and open(out, 'rb').read() == L.gray_reference(bmp)
         row = open(log, encoding='utf-8').read().splitlines()[1].split(',')
-        assert row[2] == '921600' and row[3] == '6.25' and row[4] == '8' and row[11] == 'PASS' and mcu.baud() == 921600, row
+        assert row[2] == '921600' and row[3] == '6.25' and row[4] == '8' and row[11] == 'PASS' and row[12] == 'PASS' and mcu.baud() == 921600, row
         results.append(('run (gray via app.c)', 8, int(row[8]), dict(port.stats), 0))
 
         # 7) 64 KB 블록 지우기 경계: 0x50000 부터 2 블록 + 300 B → 블록 3 개를 각 첫 페이지에서 한 번씩 지움
@@ -427,6 +434,57 @@ def main():
             L.set_spi(port, 12.5)
             assert L.run(port, src, 0x60000, 921600, 'spi12', out, log, window=8, timeout=TIMEOUT, spi=12.5)
         results.append(('breadboard limit 12.5 MHz', 8, 0, {}, 0))
+
+        # 10) Flash CRC: 흑백 읽기 중 원본을 STM32 CRC 로 누적 → '0''C'. C 대역(비트 단위)과 PC(zlib 변환)가 같은 값이어야 함
+        mcu = Mcu(lib, d)
+        assert mcu.c.sim_crc_word(0x12345678) == L.stm32_crc((0x12345678).to_bytes(4, 'little')) == 0xDF8A8A2B
+        port = LossySerial(mcu, random.Random(11))
+        ncrc = 0
+        with contextlib.redirect_stdout(io.StringIO()):
+            # gap 0~3 B 로 픽셀 시작 정렬(off & 3)을 다 돌리고, tail 로 파일 길이 % 4 도 다 돌림. gap/tail 600·300 B 는 aux 조각 여러 개
+            for gap, tail, w in ((0, 0, 97), (1, 3, 5), (2, 1, 41), (3, 2, 2), (17, 0, 13), (600, 300, 30), (1, 0, 2048)):
+                f = L.make_bmp(w, -3 if w == 2048 else 9, bytes(rng.getrandbits(8) for _ in range(w * (3 if w == 2048 else 9) * 3)),
+                               gap=bytes(rng.getrandbits(8) for _ in range(gap)), tail=bytes(rng.getrandbits(8) for _ in range(tail)))
+                L.upload(port, f, 0x90000, 8, timeout=TIMEOUT)
+                g, crc, n = L.gray_recv(port, 0x90000, len(f))
+                assert g == L.gray_reference(f) and (crc, n) == L.flash_crc(f), (gap, tail, w, hex(crc), n)
+                # Len 0: 픽셀 끝까지(4 의 배수로 올림)
+                g, crc0, n0 = L.gray_recv(port, 0x90000)
+                end = L.bmp_info(f)[3] + L.bmp_info(f)[4] * L.bmp_info(f)[2]
+                assert n0 == (end + 3) & ~3 and crc0 == L.stm32_crc(mcu.flash(0x90000, n0)), (gap, tail, w)
+                ncrc += 1
+            assert mcu.stat(4) == 0, f'정렬 안 된 버퍼로 HAL_CRC_Accumulate {mcu.stat(4)} 번'
+            # 플래시 1 B 변조: 헤더 예약 바이트 / gap / 픽셀 / tail / 0xFF 채움 자리. 흑백은 픽셀 변조 때만 달라지고 CRC 는 모두 잡아야 함
+            f = L.make_bmp(30, 9, bytes(rng.getrandbits(8) for _ in range(30 * 9 * 3)), gap=b'G' * 10, tail=b'T' * 5)
+            off = L.BMP_HDR + 10
+            for where, pos, gray_same in (('header', 6, True), ('gap', L.BMP_HDR + 4, True), ('pixel', off + 100, False),
+                                          ('tail', len(f) - 2, True), ('pad', len(f) + 1, True)):
+                L.upload(port, f, 0x90000, 8, timeout=TIMEOUT)
+                orig = mcu.flash(0x90000 + pos, 1)[0]
+                mcu.poke(0x90000 + pos, orig ^ 0x10)
+                g, crc, n = L.gray_recv(port, 0x90000, len(f))
+                want, wn = L.flash_crc(f)
+                assert n == wn and crc != want, where
+                assert (g == L.gray_reference(f)) == gray_same, where
+                ncrc += 1
+        # run 결과: 변조하면 Flash CRC FAIL, result FAIL
+        mcu2 = Mcu(lib, d)
+        port2 = LossySerial(mcu2, random.Random(12))
+        open(src, 'wb').write(f)
+        real_recv = L.gray_recv
+
+        def tamper_then_recv(p, a, length=0):
+            mcu2.poke(a + L.BMP_HDR + 4, 0x00)        # gap 1 B
+            return real_recv(p, a, length)
+        L.gray_recv = tamper_then_recv
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                ok = L.run(port2, src, 0xA0000, 115200, 'tamper', out, log, window=8, timeout=TIMEOUT)
+        finally:
+            L.gray_recv = real_recv
+        row = open(log, encoding='utf-8').read().splitlines()[-1].split(',')
+        assert not ok and row[11] == 'FAIL' and row[12] == 'FAIL' and 'Flash CRC' in ','.join(row[13:]), row
+        results.append(('flash CRC match/tamper', 8, 0, {'cases': ncrc + 1}, 0))
 
     print(f'{"case":24} {"win":>3} {"retx":>5} {"sec":>5}  faults')
     for name, win, retx, s, dt in results:
