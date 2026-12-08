@@ -7,7 +7,7 @@
 
 #define ROW_MAX    6144u       /* shortcut: 24-bit 한 행 6144 B(폭 2048 px)까지만. 더 넓은 이미지는 행을 나눠 읽도록 바꿀 것 */
 #define GQ_SIZE    8192u       /* 2의 거듭제곱: 회색 헤더 1078 B + 행 여러 개 */
-#define PAGE_RING  16u         /* 2의 거듭제곱: 받은 페이지를 플래시에 쓰기 전까지 담는 링 (섹터 지우는 동안 PC 윈도우를 받아 둠) */
+#define PAGE_RING  16u         /* 2의 거듭제곱: 받은 페이지를 플래시에 쓰기 전까지 담는 링 (블록 지우는 동안 PC 윈도우를 받아 둠) */
 
 /* linger: 업로드가 끝난 뒤에도 마지막 번호(pre)를 기억. 마지막 ACK 가 사라져 PC 가 마지막 프레임을 다시 보내면 ACK 만 다시 */
 static struct { uint8_t active, finishing, linger, pre; uint32_t addr, left; } dl;
@@ -90,7 +90,9 @@ static uint8_t Ch8Start(const uint8_t *f)
 
   if (rb.state || idPending) { Link_Nack(f[5]); return 1; }
   if (pageWriting) return 0;   /* 취소된 쓰기가 끝날 때까지 프레임을 큐에 둔다 */
-  if (f[4] != 0x31u || f[5] != 0u || (addr & 0xFFFu) || addr >= FLASH_BYTES || size == 0u || size > FLASH_BYTES - addr) {
+  /* 64 KB 블록 정렬. 블록 첫 페이지마다 그 블록 전체를 지우므로 지워지는 범위는 addr ~ (addr+size 를 블록 단위로 올림).
+   * addr 이 블록 정렬이고 FLASH_BYTES 가 블록의 배수라(spi_flash.c _Static_assert) size <= FLASH_BYTES - addr 이면 그 범위도 플래시 안 */
+  if (f[4] != 0x31u || f[5] != 0u || (addr & (FLASH_BLOCK - 1u)) || addr >= FLASH_BYTES || size == 0u || size > FLASH_BYTES - addr) {
     Link_Nack(f[5]);
     return 1;
   }
@@ -115,7 +117,7 @@ static uint8_t Ch8Data(const uint8_t *f)
   /* Go-Back-N: 기다리는 번호(pre+1, 255 → 0 넘김 포함)가 아니면 조용히 버린다.
    * 앞 프레임이 빠져 건너뛴 것이든 재전송된 옛 프레임이든 PC 가 시간 초과 뒤 확인된 다음 번호부터 다시 보낸다 */
   if (idx != (uint8_t)(dl.pre + 1u)) return 1;
-  if (pageFull[pageW]) return 0;             /* 링이 가득(섹터 지우는 중): 큐에 두고 나중에 ACK */
+  if (pageFull[pageW]) return 0;             /* 링이 가득(블록 지우는 중): 큐에 두고 나중에 ACK */
   memcpy(page[pageW] + FLASH_HDR, f + 4, FLASH_PAGE);
   pageAddr[pageW] = dl.addr;
   pageFull[pageW] = 1;
@@ -236,6 +238,17 @@ static uint8_t RbStep(void)
   return did;
 }
 
+/* ---------- Ch6: SPI2 클럭 '0''6' Div (2 / 4 / 8 = 25 / 12.5 / 6.25 MHz) ---------- */
+static uint8_t Ch6Func(const uint8_t *f)
+{
+  NewSession();
+  if (rb.state || idPending) { Link_Nack('6'); return 1; }
+  if (Flash_Busy()) return 0;                /* 쓰던 페이지/블록 지우기가 끝날 때까지 큐에 둔다 */
+  if (Flash_SetClockDiv(f[3]) != HAL_OK) { Link_Nack('6'); return 1; }
+  Link_Ack('6');
+  return 1;
+}
+
 /* ---------- Ch7: baud 전환 '0''7' Baud[4] Over8 ---------- */
 static uint8_t Ch7Func(const uint8_t *f)
 {
@@ -253,6 +266,7 @@ uint16_t App_FrameLen(const uint8_t *h, uint16_t n)
 {
   switch (h[2]) {
   case '0': return 5u;                                 /* STX '0''0' ETX CHK */
+  case '6': return 6u;                                 /* STX '0''6' Div ETX CHK */
   case '7': return 10u;                                /* STX '0''7' Baud[4] Over8 ETX CHK */
   case '8':                                            /* 데이터 262 / 시작 16 (0x20 0x31 idx Addr[4] Size[4]) */
     if (!dl.active && !dl.linger) return 16u;
@@ -268,6 +282,7 @@ uint8_t App_Dispatch(const uint8_t *f)
 {
   switch (f[2]) {
   case '0': return Ch0Func();
+  case '6': return Ch6Func(f);
   case '7': return Ch7Func(f);
   case '8':
     if (IsStart(f)) {                        /* 업로드 중 새 시작 = PC 재시작 또는 시작 ACK 유실: 지금 것을 버리고 새로 */

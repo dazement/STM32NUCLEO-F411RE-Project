@@ -5,8 +5,9 @@
  * - UART TX: DMA 한 번 = 프레임 하나. sim_step 이 꺼내 주고 TxCplt 콜백을 부른다
  * - baud: HAL_UART_Init 이 정한 값을 sim_baud 로 알려 준다. PC 쪽 baud 와 다르면 Python 이 바이트를 깨뜨린다
  * - 부팅은 MX_USART2_UART_Init 처럼 115200, oversampling 16, PCLK1 50 MHz
- * - 플래시: 4 MiB 메모리. NOR 처럼 쓰기는 AND(지우기 없이 쓰면 틀린 값), 섹터 첫 페이지면 그 섹터를 지움.
- *   바쁜 시간은 실제 시계 기준 (페이지 쓰기 / 섹터 지우기 / 읽기 바이트당) */
+ * - 플래시: 4 MiB 메모리. NOR 처럼 쓰기는 AND(지우기 없이 쓰면 틀린 값), 64 KB 블록 첫 페이지면 그 블록을 지움
+ *   (spi_flash.c 와 같은 규칙). 바쁜 시간은 실제 시계 기준 (페이지 쓰기 / 블록 지우기 / 읽기는 SPI 클럭에 비례)
+ * - SPI 클럭: Flash_SetClockDiv(2/4/8). min_div 보다 빠르면(브레드보드 한계 흉내) 읽은 값이 깨진다 */
 #include <string.h>
 #include <time.h>
 #include "main.h"
@@ -27,9 +28,9 @@ static uint8_t txPending;
 
 static uint8_t mem[FLASH_BYTES];
 static uint64_t busyUntil;
-static uint32_t pageUs = 400, eraseUs = 40000;   /* W25Q32 typical: 페이지 쓰기 0.4 ms, 4 KB 지우기 45 ms */
-static uint8_t flashErr;
-static uint32_t writes, erases, badWrites;
+static uint32_t pageUs = 400, eraseUs = 150000;   /* W25Q32 typical: 페이지 쓰기 0.4 ms, 64 KB 블록 지우기 150 ms */
+static uint8_t flashErr, spiDiv = 8, minDiv = 2;
+static uint32_t writes, erases, badWrites, clockWhileBusy, rdFlip;
 
 static uint64_t NowUs(void)
 {
@@ -79,10 +80,20 @@ HAL_StatusTypeDef HAL_UARTEx_ReceiveToIdle_DMA(UART_HandleTypeDef *h, uint8_t *p
 uint8_t Flash_Busy(void) { return NowUs() < busyUntil; }
 uint8_t Flash_Error(void) { return flashErr; }
 
+/* SPI 가 배선 한계보다 빠르면 읽은 바이트 일부의 비트가 틀린다 (MISO 샘플링 실패 흉내) */
+static void Noisy(uint8_t *p, uint32_t n)
+{
+  uint32_t i;
+
+  if (spiDiv >= minDiv) return;
+  for (i = 0; i < n; i += 7u) { rdFlip = rdFlip * 1103515245u + 12345u; p[i] ^= (uint8_t)(1u << ((rdFlip >> 16) & 7u)); }
+}
+
 HAL_StatusTypeDef Flash_ReadID(uint8_t *buf)
 {
   if (Flash_Busy()) return HAL_BUSY;
   buf[1] = 0xEF; buf[2] = 0x40; buf[3] = 0x16;
+  Noisy(buf + 1, 3);
   flashErr = 0;
   busyUntil = NowUs() + 10u;
   return HAL_OK;
@@ -93,8 +104,9 @@ HAL_StatusTypeDef Flash_Read(uint32_t addr, uint8_t *buf, uint16_t len)
   if (Flash_Busy()) return HAL_BUSY;
   if (addr > FLASH_BYTES || len > FLASH_BYTES - addr) return HAL_ERROR;
   memcpy(buf + FLASH_HDR, mem + addr, len);
+  Noisy(buf + FLASH_HDR, len);
   flashErr = 0;
-  busyUntil = NowUs() + len * 13u / 10u;   /* 6.25 MHz SPI ≈ 1.3 µs/B */
+  busyUntil = NowUs() + (uint64_t)len * 8u * spiDiv / 50u;   /* 8 bit × div / 50 MHz */
   return HAL_OK;
 }
 
@@ -104,7 +116,7 @@ HAL_StatusTypeDef Flash_WritePage(uint32_t addr, uint8_t *buf)
 
   if (Flash_Busy()) return HAL_BUSY;
   if ((addr & (FLASH_PAGE - 1u)) || addr >= FLASH_BYTES) { badWrites++; return HAL_ERROR; }
-  if ((addr & 0xFFFu) == 0u) { memset(mem + addr, 0xFF, 0x1000); us += eraseUs; erases++; }   /* spi_flash.c 와 같은 규칙 */
+  if ((addr & (FLASH_BLOCK - 1u)) == 0u) { memset(mem + addr, 0xFF, FLASH_BLOCK); us += eraseUs; erases++; }   /* spi_flash.c 와 같은 규칙 */
   for (i = 0; i < FLASH_PAGE; i++) mem[addr + i] &= buf[FLASH_HDR + i];
   writes++;
   flashErr = 0;
@@ -112,11 +124,20 @@ HAL_StatusTypeDef Flash_WritePage(uint32_t addr, uint8_t *buf)
   return HAL_OK;
 }
 
+HAL_StatusTypeDef Flash_SetClockDiv(uint8_t div)
+{
+  if (div != 2u && div != 4u && div != 8u) return HAL_ERROR;
+  if (Flash_Busy()) { clockWhileBusy++; return HAL_BUSY; }   /* app.c 가 idle 을 확인하고 불러야 함 → 0 이어야 정상 */
+  spiDiv = div;
+  return HAL_OK;
+}
+
 /* ---------- Python 에서 부르는 함수 ---------- */
-int sim_init(uint32_t page_us, uint32_t erase_us)
+int sim_init(uint32_t page_us, uint32_t erase_us, uint32_t min_div)
 {
   pageUs = page_us;
   eraseUs = erase_us;
+  minDiv = (uint8_t)min_div;
   memset(mem, 0xA5, sizeof mem);   /* 지우지 않고 쓰면 AND 결과가 틀려서 드러나게 */
   return Link_Start(&huart) == HAL_OK ? 0 : -1;
 }
@@ -156,4 +177,15 @@ int sim_step(uint8_t *out, int *did)
 
 const uint8_t *sim_mem(void) { return mem; }
 uint32_t sim_baud(void) { return lineBaud; }
-uint32_t sim_stat(int which) { return which == 0 ? writes : which == 1 ? erases : badWrites; }
+/* 0 쓰기 횟수, 1 지우기 횟수, 2 잘못된 주소 쓰기, 3 바쁠 때 SPI 클럭 변경 시도 */
+uint32_t sim_stat(int which)
+{
+  switch (which) {
+  case 0: return writes;
+  case 1: return erases;
+  case 2: return badWrites;
+  default: return clockWhileBusy;
+  }
+}
+uint32_t sim_spi_div(void) { return spiDiv; }
+int sim_flash_busy(void) { return Flash_Busy(); }

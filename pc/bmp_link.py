@@ -12,6 +12,7 @@ run 결과는 pc/results/timings.csv 에 한 줄씩 쌓이고, 받은 흑백 BMP
 
 baud: 보드는 115200 으로 부팅한다. 모든 명령은 115200 으로 연결을 확인한 뒤 '0''7' 로 --baud(기본 921600)로
 바꾸고, 끝나면 115200 으로 되돌린다. 2 Mbaud 등은 --over8 (USART oversampling 8) 로도 쓸 수 있다.
+SPI: 보드는 6.25 MHz 로 부팅한다. --spi 6.25/12.5/25 를 '0''6' 으로 바꾸고 JEDEC ID 로 확인, 끝나면 6.25 로.
 
 Windows 는 PORT 자리에 COM5 처럼 (장치 관리자 → 포트 → STLink Virtual COM Port).
 pip3 install pyserial 필요 (test 는 불필요).
@@ -34,9 +35,13 @@ GRAY_HDR = 54 + 256 * 4
 ROW_MAX = 6144                                       # 펌웨어 app.c 의 한 행 버퍼 크기
 BOOT_BAUD = 115200                                   # 펌웨어 MX_USART2_UART_Init (부팅)
 REVERT_S = 5.0                                       # 펌웨어 LINK_REVERT_MS: 조용하면 부팅 baud 로 돌아감
+FLASH_BLOCK = 0x10000                                # 64 KB: 펌웨어가 블록 첫 페이지마다 블록 전체를 지움 → 시작 주소는 블록 정렬
+SPI_DIV = {6.25: 8, 12.5: 4, 25.0: 2}                # SPI2 = PCLK1 50 MHz / div
+BOOT_SPI = 6.25
+JEDEC = b'\xef\x40\x16'                             # W25Q32
 WINDOW_MAX = 32                                      # 펌웨어 RX 큐 16 KB 에 262 B 프레임 32 개(8.4 KB)는 넉넉히 들어감
 RESULTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'results')
-CSV_FIELDS = ['time', 'label', 'baud', 'window', 'file', 'bytes', 'upload_s', 'retx', 'gray_s', 'total_s', 'result', 'note']
+CSV_FIELDS = ['time', 'label', 'baud', 'spi', 'window', 'file', 'bytes', 'upload_s', 'retx', 'gray_s', 'total_s', 'result', 'note']
 
 
 class LinkError(Exception):
@@ -102,8 +107,8 @@ def wait_ack(port, idx, timeout):
     return False
 
 
-def send_until_ack(port, f, idx, tries=5, timeout=2.0):
-    # 시작 프레임용 stop-and-wait. timeout 2 s > 섹터 지우기 최대 400 ms
+def send_until_ack(port, f, idx, tries=5, timeout=3.0):
+    # 시작 프레임용 stop-and-wait. timeout 3 s > 64 KB 블록 지우기 최대 2 s
     for _ in range(tries):
         port.write(f)
         if wait_ack(port, idx, timeout):
@@ -111,28 +116,46 @@ def send_until_ack(port, f, idx, tries=5, timeout=2.0):
     raise LinkError(f'frame {idx}: ACK 없음')
 
 
-def ident(port):
-    port.reset_input_buffer()
-    port.write(frame(b'00'))
-    p = read_frame(port, 1.0)
-    if p is None or p[:2] != b'00':
-        raise LinkError(f'응답 이상: {p}')
-    ok = p[2:] == b'\xef\x40\x16'
-    print('JEDEC ID', p[2:].hex(' '), '(W25Q32 OK)' if ok else '(ef 40 16 이어야 함: 배선/전원 확인)')
-
-
-def ping(port, timeout=0.5):
-    """'0''0' (JEDEC ID) 에 올바른 응답이 오면 True. baud 가 맞는지 확인용."""
+def jedec_id(port, timeout=1.0):
+    """'0''0' 응답의 JEDEC ID 3 B, 응답이 없으면 None."""
     port.reset_input_buffer()
     port.write(frame(b'00'))
     end = time.monotonic() + timeout
     while (left := end - time.monotonic()) > 0:
         p = read_frame(port, left)
         if p is None:
-            return False
+            return None
         if p[:2] == b'00':
-            return True
-    return False
+            return p[2:]
+    return None
+
+
+def ident(port):
+    i = jedec_id(port)
+    if i is None:
+        raise LinkError('JEDEC ID 응답 없음')
+    print('JEDEC ID', i.hex(' '), '(W25Q32 OK)' if i == JEDEC else '(ef 40 16 이어야 함: 배선/전원/SPI 클럭 확인)')
+
+
+def ping(port, timeout=0.5):
+    """'0''0' 에 응답이 오면 True (ID 값은 안 봄). baud 가 맞는지 확인용."""
+    return jedec_id(port, timeout) is not None
+
+
+def set_spi(port, mhz):
+    """'0''6' Div 로 SPI2 클럭을 바꾸고 JEDEC ID 로 배선이 그 클럭을 견디는지 확인한다."""
+    if mhz not in SPI_DIV:
+        raise LinkError(f'spi 는 {", ".join(f"{m:g}" for m in SPI_DIV)} MHz 중 하나')
+    port.reset_input_buffer()
+    port.write(frame(b'06' + bytes([SPI_DIV[mhz]])))
+    try:
+        if not wait_ack(port, ord('6'), 3.0):        # 블록 지우는 중이면 끝날 때까지(최대 2 s) 미뤄짐
+            raise LinkError('ACK 없음')
+    except LinkError as e:
+        raise LinkError(f'SPI {mhz:g} MHz 거부 또는 응답 없음 ({e})')
+    i = jedec_id(port)
+    if i != JEDEC:
+        raise LinkError(f'SPI {mhz:g} MHz 에서 JEDEC ID {i.hex(" ") if i else "없음"} (ef 40 16 이어야 함): 배선이 이 클럭을 못 견딤')
 
 
 def set_baud(port, baud, over8=False):
@@ -151,8 +174,9 @@ def set_baud(port, baud, over8=False):
         raise LinkError(f'{baud} baud 에서 응답 없음 (보드는 {REVERT_S:.0f} s 뒤 {BOOT_BAUD} 로 돌아감)')
 
 
-def connect(port, baud, over8=False, revert_s=REVERT_S):
-    """보드와 baud 맞추기. 지난 실행이 다른 baud 로 남겨 뒀으면 보드가 부팅 baud 로 돌아올 때까지 기다린다."""
+def connect(port, baud, over8=False, revert_s=REVERT_S, spi=BOOT_SPI):
+    """보드와 baud 맞추고 SPI 클럭 설정. 지난 실행이 다른 baud 로 남겨 뒀으면 보드가 부팅 baud 로 돌아올 때까지 기다린다.
+    SPI 클럭은 보드가 기억하므로(지난 실행이 25 MHz 로 남겼을 수 있음) 늘 보낸다."""
     port.baudrate = BOOT_BAUD
     if not ping(port):
         print(f'{BOOT_BAUD} 응답 없음: 보드가 다른 baud 에 남아 있으면 {revert_s:.0f} s 뒤 돌아옴, 기다림...')
@@ -161,28 +185,34 @@ def connect(port, baud, over8=False, revert_s=REVERT_S):
             raise LinkError(f'{BOOT_BAUD} baud 에서 응답 없음 (배선/포트/펌웨어 확인, 보드 리셋)')
     if baud != BOOT_BAUD or over8:
         set_baud(port, baud, over8)
+    set_spi(port, spi)
 
 
 def disconnect(port):
-    """보드를 부팅 baud 로 돌려놓는다 (다음 실행이 기다리지 않게). 실패해도 보드가 알아서 돌아간다."""
-    if port.baudrate == BOOT_BAUD:
-        return
+    """보드를 부팅 상태(SPI 6.25 MHz, 115200)로 돌려놓는다 (다음 실행이 기다리지 않게).
+    실패해도 baud 는 보드가 알아서 돌아가고, SPI 는 다음 connect 가 다시 정한다."""
     try:
-        set_baud(port, BOOT_BAUD)
+        set_spi(port, BOOT_SPI)
     except LinkError:
         pass
+    if port.baudrate != BOOT_BAUD:
+        try:
+            set_baud(port, BOOT_BAUD)
+        except LinkError:
+            pass
 
 
-def upload(port, data, addr, window=8, timeout=2.0, tries=5):
+def upload(port, data, addr, window=8, timeout=3.0, tries=5):
     """data 를 플래시 addr 에 쓴다. (걸린 시간(초), 재전송한 프레임 수) 반환. 시간 = 시작 프레임 ~ 마지막 ACK.
 
     Go-Back-N: ACK 를 기다리지 않고 확인 안 된 프레임을 최대 window 개까지 보낸다. ACK idx 는 누적
     (idx 까지 다 받음). 가장 오래된 미확인 프레임(base)이 timeout 동안 확인 안 되면 base 부터 다시 보낸다.
+    timeout 3 s > 64 KB 블록 지우기 최대 2 s (지우는 동안 MCU 는 ACK 를 미룬다).
     MCU 는 순서가 어긋난 프레임을 조용히 버리고, 마지막 ACK 는 모든 페이지가 플래시에 들어간 뒤 보낸다.
     window=1 이면 예전 stop-and-wait 와 같다.
     """
-    if addr % 4096 or addr + len(data) > FLASH_BYTES:
-        raise LinkError('addr 는 4 KB 정렬, addr+파일크기 <= 4 MiB')
+    if addr % FLASH_BLOCK or addr + len(data) > FLASH_BYTES:
+        raise LinkError('addr 는 64 KB 정렬(0x10000 배수), addr+파일크기 <= 4 MiB')
     if not 1 <= window <= WINDOW_MAX:
         raise LinkError(f'window 는 1..{WINDOW_MAX}')
     t = time.perf_counter()
@@ -334,7 +364,7 @@ def log_csv(path, row):
         w.writerow(row)
 
 
-def run(port, path, addr, baud, label, out, csv_path, window=8, timeout=2.0):
+def run(port, path, addr, baud, label, out, csv_path, window=8, timeout=3.0, spi=BOOT_SPI):
     """upload → gray → 비교. 구간 시간을 출력하고 csv 에 한 줄 추가. PASS 면 True."""
     data = open(path, 'rb').read()
     ref = gray_reference(data)                       # 몇 분짜리 업로드 전에 입력부터 확인
@@ -358,12 +388,12 @@ def run(port, path, addr, baud, label, out, csv_path, window=8, timeout=2.0):
 
     fmt = lambda v: '-' if v is None else f'{v:.2f}'
     rate = lambda n, v: '' if not v else f'  ({n / 1024 / v:.2f} KiB/s)'
-    print(f'--- {label} @ {baud} baud, window {window}, {os.path.basename(path)} {len(data)} B ---')
+    print(f'--- {label} @ {baud} baud, SPI {spi:g} MHz, window {window}, {os.path.basename(path)} {len(data)} B ---')
     print(f'upload : {fmt(t_up)} s{rate(len(data), t_up)}' + ('' if retx is None else f'  재전송 {retx}'))
     print(f'gray   : {fmt(t_gray)} s{rate(len(ref), t_gray)}')
     print(f'total  : {total:.2f} s')
     print(f'result : {result}' + (f'  {note}' if note else f'  ({out} == PC 기준값, {len(ref)} B)'))
-    log_csv(csv_path, [datetime.datetime.now().isoformat(timespec='seconds'), label, baud, window, os.path.basename(path),
+    log_csv(csv_path, [datetime.datetime.now().isoformat(timespec='seconds'), label, baud, f'{spi:g}', window, os.path.basename(path),
                        len(data), fmt(t_up), '-' if retx is None else retx, fmt(t_gray), f'{total:.2f}', result, note])
     print(f'기록: {csv_path}')
     return ok
@@ -409,14 +439,14 @@ def selftest():
         src, out, log = os.path.join(d, 'in.bmp'), os.path.join(d, 'out.bmp'), os.path.join(d, 't.csv')
         open(src, 'wb').write(make_bmp(41, 7, px))
         with contextlib.redirect_stdout(io.StringIO()):
-            assert run(FakeMcu(), src, 0x1000, 115200, 'ok', out, log)
-            assert not run(FakeMcu(corrupt=True), src, 0x1000, 115200, 'bad', out, log)
-            assert not run(FakeMcu(nack=True), src, 0x1000, 115200, 'nack', out, log)
+            assert run(FakeMcu(), src, 0, 115200, 'ok', out, log)
+            assert not run(FakeMcu(corrupt=True), src, 0, 115200, 'bad', out, log)
+            assert not run(FakeMcu(nack=True), src, 0, 115200, 'nack', out, log)
         assert open(out, 'rb').read()[GRAY_HDR:] != gray_reference(make_bmp(41, 7, px))[GRAY_HDR:]   # 마지막은 corrupt 결과
         rows = list(csv.reader(open(log, encoding='utf-8')))
         assert rows[0] == CSV_FIELDS and [r[1] for r in rows[1:]] == ['ok', 'bad', 'nack']
-        assert [r[10] for r in rows[1:]] == ['PASS', 'FAIL', 'FAIL'] and rows[3][11].startswith('MCU NACK')
-        assert rows[1][8] != '-' and rows[3][8] == '-' and rows[1][3] == '8' and rows[1][7] == '0'
+        assert [r[11] for r in rows[1:]] == ['PASS', 'FAIL', 'FAIL'] and rows[3][12].startswith('MCU NACK')
+        assert rows[1][9] != '-' and rows[3][9] == '-' and rows[1][4] == '8' and rows[1][8] == '0' and rows[1][3] == '6.25'
     print('self-test OK')
 
 
@@ -492,7 +522,7 @@ def command(a, port):
         stem = os.path.splitext(os.path.basename(a.file))[0]
         out = a.out or os.path.join(RESULTS, stem + '_gray.bmp')
         os.makedirs(os.path.dirname(out) or '.', exist_ok=True)
-        if not run(port, a.file, a.addr, a.baud, a.label or stem, out, a.csv, a.window):
+        if not run(port, a.file, a.addr, a.baud, a.label or stem, out, a.csv, a.window, spi=a.spi):
             sys.exit(1)
 
 
@@ -501,9 +531,10 @@ def main():
     ap.add_argument('port', help='예: /dev/cu.usbmodem1103, COM5, 또는 test')
     ap.add_argument('cmd', nargs='?', choices=['id', 'upload', 'gray', 'run'])
     ap.add_argument('file', nargs='?')
-    ap.add_argument('--addr', type=lambda s: int(s, 0), default=0)
+    ap.add_argument('--addr', type=lambda s: int(s, 0), default=0, help='플래시 시작 주소, 64 KB 정렬 (예: 0x10000)')
     ap.add_argument('--baud', type=int, default=921600, help=f'연결 뒤 바꿀 baud (부팅은 {BOOT_BAUD})')
     ap.add_argument('--over8', action='store_true', help='USART oversampling 8 (예: 2000000)')
+    ap.add_argument('--spi', type=float, default=BOOT_SPI, choices=sorted(SPI_DIV), help='SPI2 클럭 MHz (부팅 6.25)')
     ap.add_argument('--window', type=int, default=8, help=f'upload/run: ACK 없이 보낼 최대 프레임 수 (1..{WINDOW_MAX}, 1 = stop-and-wait)')
     ap.add_argument('--label', help='run: csv 에 남길 이름 (기본: 파일 이름)')
     ap.add_argument('--out', help='run: 받은 흑백 BMP 경로 (기본: pc/results/<이름>_gray.bmp)')
@@ -517,7 +548,7 @@ def main():
     try:
         with serial.Serial(a.port, BOOT_BAUD, timeout=0.05) as port:
             try:
-                connect(port, a.baud, a.over8)
+                connect(port, a.baud, a.over8, spi=a.spi)
                 command(a, port)
             finally:
                 disconnect(port)

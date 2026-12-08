@@ -4,6 +4,7 @@
 펌웨어 C 코드를 HAL/플래시 대역(pc/sim)과 함께 공유 라이브러리로 빌드하고, 가짜 시리얼로 이어서
 프레임 손실, 깨진 바이트, 일부 바이트 손실(프레임이 짧아짐), 지연(PC 시간 초과보다 긴 것 포함)을 넣은 채
 upload → gray 를 돌린다. baud 전환('0''7')도: PC 와 MCU 의 baud 가 다르면 바이트가 깨진다.
+64 KB 블록 지우기 경계, 지우는 동안 프레임 대기, SPI 클럭 변경('0''6')과 배선 한계(빠른 클럭에서 읽기 깨짐)도 본다.
 확인: 업로드가 끝나면 플래시 내용 == 파일, 흑백 결과 == gray_reference.
 
   python3 pc/test_link_sim.py            # cc(clang/gcc) 필요, 약 2분
@@ -41,7 +42,7 @@ class Mcu:
     """시뮬레이션 MCU 하나. 펌웨어 상태가 전역 static 이라 인스턴스마다 라이브러리 사본을 따로 연다."""
     count = 0
 
-    def __init__(self, lib, d, page_us=400, erase_us=40000):
+    def __init__(self, lib, d, page_us=400, erase_us=150000, min_div=2):
         Mcu.count += 1
         path = os.path.join(d, f'libsim{Mcu.count}.so')
         shutil.copy(lib, path)
@@ -49,7 +50,8 @@ class Mcu:
         self.c.sim_mem.restype = ctypes.c_void_p
         self.c.sim_stat.restype = ctypes.c_uint32
         self.c.sim_baud.restype = ctypes.c_uint32
-        assert self.c.sim_init(page_us, erase_us) == 0
+        self.c.sim_spi_div.restype = ctypes.c_uint32
+        assert self.c.sim_init(page_us, erase_us, min_div) == 0
         self.out = ctypes.create_string_buffer(512)
         self.did = ctypes.c_int()
 
@@ -69,6 +71,12 @@ class Mcu:
             if not self.did.value:
                 break
         return frames
+
+    def spi_div(self):
+        return self.c.sim_spi_div()
+
+    def busy(self):
+        return bool(self.c.sim_flash_busy())
 
     def flash(self, addr, n):
         return ctypes.string_at(self.c.sim_mem() + addr, n)
@@ -208,22 +216,22 @@ def main():
 
         # 1) 손실 없음: window 1/4/8/16/32 모두 재전송 0
         for win in (1, 4, 8, 16, 32):
-            _, _, retx, _ = case(f'clean w{win}', big, 0x2000, win)
+            _, _, retx, _ = case(f'clean w{win}', big, 0x20000, win)
             assert retx == 0, f'손실 없는데 재전송 {retx}'
 
         # 2) 프레임 손실 (PC→MCU 데이터, MCU→PC ACK 모두), 깨진 바이트, 연속 손실
         for win in (1, 4, 8, 16):
-            _, _, retx, s = case(f'drop10% w{win}', big, 0x2000, win, drop=0.10)
+            _, _, retx, s = case(f'drop10% w{win}', big, 0x20000, win, drop=0.10)
             assert retx > 0 and s.get('tx_drop') and s.get('rx_drop')
-        case('corrupt8% w8', big, 0x2000, 8, corrupt=0.08)
-        case('burst w8', big, 0x2000, 8, drop=0.03, burst=4)
+        case('corrupt8% w8', big, 0x20000, 8, corrupt=0.08)
+        case('burst w8', big, 0x20000, 8, drop=0.03, burst=4)
 
         # 2b) 일부 바이트만 사라짐: 뒤에 아무것도 안 오면 MCU 는 200 ms 뒤 RX 큐만 비우고 업로드는 계속.
         #     w1 은 모든 프레임이 윈도우의 마지막이라 이 경로를 매번 탄다
         for win in (1, 8):
-            _, _, retx, s = case(f'trunc5% w{win}', big, 0x2000, win, trunc=0.05)
+            _, _, retx, s = case(f'trunc5% w{win}', big, 0x20000, win, trunc=0.05)
             assert s.get('tx_trunc') and retx > 0
-        case('trunc+drop w16', big, 0x2000, 16, trunc=0.04, drop=0.04)
+        case('trunc+drop w16', big, 0x20000, 16, trunc=0.04, drop=0.04)
 
         # 2c) PC 가 업로드 중간에 멈췄다가(프로그램 재시작) 처음부터 다시: MCU 는 업로드 중에 온 시작 프레임을 알아보고 새로 시작
         mcu = Mcu(lib, d)
@@ -238,7 +246,7 @@ def main():
         port.write = write_then_die
         with contextlib.redirect_stdout(io.StringIO()):
             try:
-                L.upload(port, big, 0x2000, 8, timeout=TIMEOUT)
+                L.upload(port, big, 0x20000, 8, timeout=TIMEOUT)
                 assert False
             except KeyboardInterrupt:
                 pass
@@ -249,8 +257,8 @@ def main():
         results.append(('PC restart mid-upload', 8, retx, {}, time.monotonic() - t))
 
         # 3) 지연: 일부 프레임이 PC 시간 초과보다 늦게 도착 → 불필요한 재전송, 늦은 중복 ACK, 옛 프레임 재도착
-        case('delay w8', big, 0x2000, 8, delay=0.05, delay_s=TIMEOUT * 1.4)
-        case('delay+drop w16', big, 0x2000, 16, drop=0.05, delay=0.05, delay_s=TIMEOUT * 1.4)
+        case('delay w8', big, 0x20000, 8, delay=0.05, delay_s=TIMEOUT * 1.4)
+        case('delay+drop w16', big, 0x20000, 16, drop=0.05, delay=0.05, delay_s=TIMEOUT * 1.4)
 
         # 4) 마지막 ACK 만 잃기: 업로드가 끝난 MCU 가 마지막 프레임 재전송에 ACK 만 다시 보내야 함 (linger)
         mcu = Mcu(lib, d)
@@ -268,8 +276,8 @@ def main():
             orig(q, f, way, baud)
         port._channel = lose_last_ack
         with contextlib.redirect_stdout(io.StringIO()):
-            _, retx = L.upload(port, big, 0x2000, 8, timeout=TIMEOUT)
-        assert lost and retx == 1 and len(seen) == 3 and mcu.flash(0x2000, len(big)) == big and mcu.stat(0) == 301
+            _, retx = L.upload(port, big, 0x20000, 8, timeout=TIMEOUT)
+        assert lost and retx == 1 and len(seen) == 3 and mcu.flash(0x20000, len(big)) == big and mcu.stat(0) == 301
         results.append(('lose last ACK w8', 8, retx, {'rx_drop': 1}, 0))
         # 그 뒤 새 업로드(시작 프레임)도 바로 받아야 함
         with contextlib.redirect_stdout(io.StringIO()):
@@ -283,8 +291,8 @@ def main():
             assert mcu.baud() == 115200 and L.ping(port)
             L.connect(port, 921600, revert_s=REVERT_MS / 1000)
             assert mcu.baud() == 921600 and port.baudrate == 921600
-            _, retx = L.upload(port, big, 0x2000, 8, timeout=TIMEOUT)
-            assert retx == 0 and mcu.flash(0x2000, len(big)) == big
+            _, retx = L.upload(port, big, 0x20000, 8, timeout=TIMEOUT)
+            assert retx == 0 and mcu.flash(0x20000, len(big)) == big
             L.set_baud(port, 2000000, over8=True)    # 전환 상태에서 다시 전환
             assert mcu.baud() == 2000000
             # PCLK1 50 MHz 로 못 만드는 baud → NACK, baud 그대로: over8 한계(6.25 M) 초과, over16 한계(3.125 M) 초과,
@@ -297,7 +305,7 @@ def main():
                     pass
                 assert mcu.baud() == 2000000 and L.ping(port)
             # PC 가 업로드 도중 사라짐 (시작 프레임만 보내고 끝)
-            port.write(L.frame(b'08' + bytes([0x20, 0x31, 0x00]) + (0x3000).to_bytes(4, 'big') + (600).to_bytes(4, 'big')))
+            port.write(L.frame(b'08' + bytes([0x20, 0x31, 0x00]) + (0x40000).to_bytes(4, 'big') + (600).to_bytes(4, 'big')))
             assert L.wait_ack(port, 0, 1.0)
             port.idle(REVERT_MS / 1000 + 0.3)        # 조용함 → 부팅 baud 로 복귀
             assert mcu.baud() == 115200
@@ -306,8 +314,8 @@ def main():
             # 새 실행: 남은 업로드가 있어도 ping/baud 전환을 받아야 함 (다른 명령 = 새 세션)
             L.connect(port, 921600, revert_s=REVERT_MS / 1000)
             assert mcu.baud() == 921600
-            _, retx = L.upload(port, big[:3000], 0x3000, 8, timeout=TIMEOUT)
-            assert retx == 0 and mcu.flash(0x3000, 3000) == big[:3000]
+            _, retx = L.upload(port, big[:3000], 0x40000, 8, timeout=TIMEOUT)
+            assert retx == 0 and mcu.flash(0x40000, 3000) == big[:3000]
             L.disconnect(port)                       # 정상 disconnect → 바로 115200
             assert mcu.baud() == 115200 and port.baudrate == 115200
             L.set_baud(port, 921600)                 # 다음 실행이 115200 으로 열면: 보드는 921600 에 남아 있음
@@ -333,13 +341,92 @@ def main():
         L.gray_recv = recv_clean
         try:
             with contextlib.redirect_stdout(io.StringIO()):
-                ok = L.run(port, src, 0x1000, 921600, 'sim', out, log, window=8, timeout=TIMEOUT)
+                ok = L.run(port, src, 0x10000, 921600, 'sim', out, log, window=8, timeout=TIMEOUT)
         finally:
             L.gray_recv = real_recv
         assert ok and open(out, 'rb').read() == L.gray_reference(bmp)
         row = open(log, encoding='utf-8').read().splitlines()[1].split(',')
-        assert row[2] == '921600' and row[3] == '8' and row[10] == 'PASS' and mcu.baud() == 921600, row
-        results.append(('run (gray via app.c)', 8, int(row[7]), dict(port.stats), 0))
+        assert row[2] == '921600' and row[3] == '6.25' and row[4] == '8' and row[11] == 'PASS' and mcu.baud() == 921600, row
+        results.append(('run (gray via app.c)', 8, int(row[8]), dict(port.stats), 0))
+
+        # 7) 64 KB 블록 지우기 경계: 0x50000 부터 2 블록 + 300 B → 블록 3 개를 각 첫 페이지에서 한 번씩 지움
+        B = L.FLASH_BLOCK
+        blk = bytes(rng.getrandbits(8) for _ in range(2 * B + 300))
+        mcu, port, dt, retx = check_upload(lib, d, 'block boundary', blk, 0x50000, 8)
+        assert mcu.stat(1) == 3, f'블록 지우기 {mcu.stat(1)} 번 != 3'
+        assert mcu.flash(0x50000 + len(blk), B - 300) == b'\xff' * (B - 300)   # 마지막 블록 나머지는 지워짐 (README 제한)
+        assert mcu.flash(0x4FF00, 256) == b'\xa5' * 256 and mcu.flash(0x80000, 256) == b'\xa5' * 256   # 앞뒤 블록은 그대로
+        results.append(('block boundary 3 blk', 8, retx, {}, dt))
+        # 플래시 끝 블록에 딱 맞게는 받고, 1 B 넘으면 / 블록 정렬 아니면 NACK
+        with contextlib.redirect_stdout(io.StringIO()):
+            _, retx = L.upload(port, blk[:B], L.FLASH_BYTES - B, 8, timeout=TIMEOUT)
+        assert mcu.flash(L.FLASH_BYTES - B, B) == blk[:B]
+        for addr, size in ((L.FLASH_BYTES - B, B + 1), (0x51000, 100), (0x50100, 100), (L.FLASH_BYTES, 1)):
+            port.reset_input_buffer()
+            port.write(L.frame(b'08' + bytes([0x20, 0x31, 0x00]) + addr.to_bytes(4, 'big') + size.to_bytes(4, 'big')))
+            p = L.read_frame(port, 1.0)
+            assert p is not None and p[0] == L.NACK, (hex(addr), size, p)
+        try:
+            L.upload(port, blk[:100], 0x1000, 8)
+            assert False
+        except L.LinkError as e:
+            assert '64 KB' in str(e)
+
+        # 8) 지우는 동안 프레임 대기: 링(16 페이지)이 차면 프레임은 RX 큐에서 기다리고 ACK 가 늦어진다
+        #    PC 시간 초과 > 지우기 시간: 재전송 없이 끝, 블록마다 지우기 시간만큼 걸림
+        mcu, port, dt, retx = check_upload(lib, d, 'erase wait', blk, 0x50000, 16)
+        assert retx == 0 and dt >= 3 * 0.15, (retx, dt)
+        results.append(('erase 150ms, PC 0.25s w16', 16, retx, {}, dt))
+        #    지우기가 PC 시간 초과보다 김 (데이터시트 max 쪽): PC 가 재전송해도 중복/옛 프레임은 버려지고 한 번씩만 쓰임
+        mcu = Mcu(lib, d, erase_us=400000)
+        port = LossySerial(mcu, random.Random(8))
+        t = time.monotonic()
+        with contextlib.redirect_stdout(io.StringIO()):
+            _, retx = L.upload(port, blk, 0x50000, 16, timeout=TIMEOUT, tries=8)
+        assert retx > 0 and mcu.flash(0x50000, len(blk)) == blk and mcu.stat(0) == (len(blk) + 255) // 256 and mcu.stat(1) == 3
+        results.append(('erase 400ms > PC 0.25s w16', 16, retx, {}, time.monotonic() - t))
+
+        # 9) SPI 클럭 '0''6': 부팅 6.25 MHz(div 8) → 12.5 / 25. 바꾼 뒤 JEDEC ID 확인
+        mcu = Mcu(lib, d)
+        port = LossySerial(mcu, random.Random(9))
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert mcu.spi_div() == 8
+            L.connect(port, 921600, spi=25.0)
+            assert mcu.spi_div() == 2
+            open(src, 'wb').write(bmp)
+            assert L.run(port, src, 0x60000, 921600, 'spi25', out, log, window=8, timeout=TIMEOUT, spi=25.0)
+            L.set_spi(port, 12.5)
+            assert mcu.spi_div() == 4
+            for bad in (0, 1, 3, 16):                 # 2/4/8 이 아니면 NACK, 클럭 그대로
+                port.reset_input_buffer()
+                port.write(L.frame(b'06' + bytes([bad])))
+                p = L.read_frame(port, 1.0)
+                assert p == bytes([L.NACK, ord('6')]) and mcu.spi_div() == 4, (bad, p)
+            # 지우는 중에 온 변경은 플래시가 idle 이 될 때까지 기다렸다가 처리 (바쁠 때 SPI 를 건드리지 않음)
+            port.write(L.frame(b'08' + bytes([0x20, 0x31, 0x00]) + (0x70000).to_bytes(4, 'big') + (600).to_bytes(4, 'big')))
+            assert L.wait_ack(port, 0, 1.0)
+            port.write(L.frame(b'08\x01' + bytes(256)))   # 블록 첫 페이지 → 지우기 시작 (150 ms)
+            assert L.wait_ack(port, 1, 1.0) and mcu.busy()
+            t = time.monotonic()
+            port.write(L.frame(b'06\x02'))
+            assert L.wait_ack(port, ord('6'), 3.0)
+            waited = time.monotonic() - t
+            assert waited > 0.08 and mcu.spi_div() == 2 and mcu.stat(3) == 0, (waited, mcu.stat(3))
+            L.disconnect(port)                        # 부팅 상태로: SPI 6.25, 115200
+            assert mcu.spi_div() == 8 and mcu.baud() == 115200
+        results.append(('spi 25/12.5, change waits erase', 8, 0, {}, waited))
+        # 배선이 12.5 MHz 까지만 견디는 보드 (sim min_div 4): 25 MHz 는 JEDEC ID 가 깨져 set_spi 가 실패, 12.5 는 PASS
+        mcu = Mcu(lib, d, min_div=4)
+        port = LossySerial(mcu, random.Random(10))
+        with contextlib.redirect_stdout(io.StringIO()):
+            try:
+                L.connect(port, 921600, spi=25.0)
+                assert False
+            except L.LinkError as e:
+                assert 'JEDEC' in str(e), e
+            L.set_spi(port, 12.5)
+            assert L.run(port, src, 0x60000, 921600, 'spi12', out, log, window=8, timeout=TIMEOUT, spi=12.5)
+        results.append(('breadboard limit 12.5 MHz', 8, 0, {}, 0))
 
     print(f'{"case":24} {"win":>3} {"retx":>5} {"sec":>5}  faults')
     for name, win, retx, s, dt in results:
