@@ -3,6 +3,8 @@
  *
  * - UART RX: 512 B circular DMA 를 흉내 내 HT/TC/IDLE 이벤트로 HAL_UARTEx_RxEventCallback 호출
  * - UART TX: DMA 한 번 = 프레임 하나. sim_step 이 꺼내 주고 TxCplt 콜백을 부른다
+ * - baud: HAL_UART_Init 이 정한 값을 sim_baud 로 알려 준다. PC 쪽 baud 와 다르면 Python 이 바이트를 깨뜨린다
+ * - 부팅은 MX_USART2_UART_Init 처럼 115200, oversampling 16, PCLK1 50 MHz
  * - 플래시: 4 MiB 메모리. NOR 처럼 쓰기는 AND(지우기 없이 쓰면 틀린 값), 섹터 첫 페이지면 그 섹터를 지움.
  *   바쁜 시간은 실제 시계 기준 (페이지 쓰기 / 섹터 지우기 / 읽기 바이트당) */
 #include <string.h>
@@ -14,7 +16,9 @@
 
 volatile uint8_t gEvent;
 
-static UART_HandleTypeDef huart = { HAL_UART_STATE_READY, HAL_UART_STATE_READY };
+static UART_HandleTypeDef huart = { { 115200u, UART_OVERSAMPLING_16 }, HAL_UART_STATE_READY, HAL_UART_STATE_READY };
+static uint32_t lineBaud = 115200u;   /* 실제로 회선에 걸린 baud (HAL_UART_Init 때 정해짐) */
+static uint8_t rxOn;
 static uint8_t *rxBuf;
 static uint16_t rxSize, rxPos;
 static const uint8_t *txPtr;
@@ -35,6 +39,21 @@ static uint64_t NowUs(void)
 }
 
 uint32_t HAL_GetTick(void) { return (uint32_t)(NowUs() / 1000u); }
+uint32_t HAL_RCC_GetPCLK1Freq(void) { return 50000000u; }
+
+HAL_StatusTypeDef HAL_UART_Init(UART_HandleTypeDef *h)
+{
+  lineBaud = h->Init.BaudRate;
+  return HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_UART_Abort(UART_HandleTypeDef *h)
+{
+  (void)h;
+  rxOn = 0;
+  txPending = 0;
+  return HAL_OK;
+}
 
 HAL_StatusTypeDef HAL_UART_Transmit_DMA(UART_HandleTypeDef *h, const uint8_t *p, uint16_t n)
 {
@@ -52,6 +71,7 @@ HAL_StatusTypeDef HAL_UARTEx_ReceiveToIdle_DMA(UART_HandleTypeDef *h, uint8_t *p
   rxBuf = p;
   rxSize = n;
   rxPos = 0;
+  rxOn = 1;
   return HAL_OK;
 }
 
@@ -104,6 +124,7 @@ int sim_init(uint32_t page_us, uint32_t erase_us)
 /* PC → MCU 바이트 n 개 도착: circular DMA 에 쓰고 HT/TC 마다, 끝에 IDLE 이벤트 */
 void sim_rx(const uint8_t *p, int n)
 {
+  if (!rxOn) return;
   while (n-- > 0) {
     rxBuf[rxPos++] = *p++;
     if (rxPos == rxSize / 2u) HAL_UARTEx_RxEventCallback(&huart, rxPos);                    /* HT */
@@ -120,7 +141,7 @@ int sim_step(uint8_t *out, int *did)
   uint8_t d;
 
   gEvent = 0;
-  Link_TxPump();
+  Link_Poll();
   d = Link_RxParse();
   d |= App_Poll();
   if (txPending) {
@@ -134,4 +155,5 @@ int sim_step(uint8_t *out, int *did)
 }
 
 const uint8_t *sim_mem(void) { return mem; }
+uint32_t sim_baud(void) { return lineBaud; }
 uint32_t sim_stat(int which) { return which == 0 ? writes : which == 1 ? erases : badWrites; }

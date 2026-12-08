@@ -8,12 +8,22 @@
 typedef enum { HAL_OK = 0, HAL_ERROR = 1, HAL_BUSY = 2, HAL_TIMEOUT = 3 } HAL_StatusTypeDef;
 
 #define HAL_UART_STATE_READY 0x20u
+#define UART_OVERSAMPLING_16 0x0000u
+#define UART_OVERSAMPLING_8  0x8000u
 
 typedef struct {
+  uint32_t BaudRate, OverSampling;
+} UART_InitTypeDef;
+
+typedef struct {
+  UART_InitTypeDef Init;
   uint32_t gState, RxState;
 } UART_HandleTypeDef;
 
 uint32_t HAL_GetTick(void);
+uint32_t HAL_RCC_GetPCLK1Freq(void);
+HAL_StatusTypeDef HAL_UART_Init(UART_HandleTypeDef *huart);
+HAL_StatusTypeDef HAL_UART_Abort(UART_HandleTypeDef *huart);
 HAL_StatusTypeDef HAL_UART_Transmit_DMA(UART_HandleTypeDef *huart, const uint8_t *p, uint16_t n);
 HAL_StatusTypeDef HAL_UARTEx_ReceiveToIdle_DMA(UART_HandleTypeDef *huart, uint8_t *p, uint16_t n);
 

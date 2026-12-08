@@ -11,6 +11,8 @@
 #define FRAME_TIMEOUT_MS 200u
 
 static UART_HandleTypeDef *hu;
+static uint32_t bootBaud, bootOver, newBaud, newOver, lastAct;
+static uint8_t switchPending;
 
 /* 책의 UART 원형 큐: RX 이벤트 ISR 이 넣고(head) main 이 뺀다(tail) */
 typedef struct {
@@ -40,19 +42,74 @@ static void     QueueDrop(uint16_t n)   { rxQ.tail = (uint16_t)((rxQ.tail + n) &
 HAL_StatusTypeDef Link_Start(UART_HandleTypeDef *huart)
 {
   hu = huart;
+  bootBaud = hu->Init.BaudRate;
+  bootOver = hu->Init.OverSampling;
   return HAL_UARTEx_ReceiveToIdle_DMA(hu, rxDma, RXDMA_SIZE);
+}
+
+/* ---------- baud 전환 ---------- */
+uint8_t Link_BaudOk(uint32_t baud, uint8_t over8)
+{
+  uint32_t pclk = HAL_RCC_GetPCLK1Freq(), d, actual, err;
+
+  if (over8 > 1u || baud < 1200u || baud > pclk / (over8 ? 8u : 16u)) return 0;   /* USARTDIV >= 1 */
+  d = (pclk + baud / 2u) / baud;              /* BRR 을 분수 포함 정수로 본 값: actual = pclk / d (oversampling 8/16 공통) */
+  actual = pclk / d;
+  err = actual > baud ? actual - baud : baud - actual;
+  return (uint64_t)err * 1000u <= (uint64_t)baud * 20u;
+}
+
+void Link_SetBaud(uint32_t baud, uint8_t over8)
+{
+  newBaud = baud;
+  newOver = over8 ? UART_OVERSAMPLING_8 : UART_OVERSAMPLING_16;
+  switchPending = 1;
+}
+
+/* TX 가 다 비었을 때만 부른다. HAL_UART_Abort 는 DMA 스트림이 멈출 때까지 잠깐(수 µs) 기다린다 */
+static void ApplyBaud(uint32_t baud, uint32_t over)
+{
+  HAL_UART_Abort(hu);
+  hu->Init.BaudRate = baud;
+  hu->Init.OverSampling = over;
+  if (HAL_UART_Init(hu) != HAL_OK && baud != bootBaud) {   /* 실패하면 부팅 baud 로 */
+    hu->Init.BaudRate = bootBaud;
+    hu->Init.OverSampling = bootOver;
+    HAL_UART_Init(hu);
+  }
+  rxOld = 0;
+  rxQ.tail = rxQ.head;                       /* 전환 중 들어온 깨진 바이트는 버림 */
+  HAL_UARTEx_ReceiveToIdle_DMA(hu, rxDma, RXDMA_SIZE);
+  lastAct = HAL_GetTick();
 }
 
 /* ---------- TX 핑퐁: main 이 한 버퍼를 채우는 동안 DMA 가 다른 버퍼를 보낸다 ---------- */
 uint8_t *Link_TxAlloc(void) { return txFull[txW] ? NULL : txBuf[txW]; }
 
-void Link_TxPump(void)
+static void TxPump(void)
 {
   if (txBusy) return;
   if (txSending) { txFull[txR] = 0; txR ^= 1u; txSending = 0; }
   if (txFull[txR]) {
     txBusy = txSending = 1;
     if (HAL_UART_Transmit_DMA(hu, txBuf[txR], txLen[txR]) != HAL_OK) txBusy = txSending = 0;   /* 다음 루프에서 재시도 */
+    else lastAct = HAL_GetTick();
+  }
+}
+
+void Link_Poll(void)
+{
+  uint8_t txIdle;
+
+  TxPump();
+  txIdle = !txBusy && !txFull[0] && !txFull[1];
+  if (!txIdle) return;
+  if (switchPending) {                       /* ACK 가 다 나간 뒤 바꾼다 */
+    switchPending = 0;
+    ApplyBaud(newBaud, newOver);
+  } else if ((hu->Init.BaudRate != bootBaud || hu->Init.OverSampling != bootOver)
+             && HAL_GetTick() - lastAct > LINK_REVERT_MS) {
+    ApplyBaud(bootBaud, bootOver);           /* PC 가 사라짐: 부팅 baud 로 돌아가 다시 연결받는다 */
   }
 }
 
@@ -69,7 +126,7 @@ void Link_TxFrame(uint8_t *f, uint16_t n)
   txLen[txW] = n + 3u;
   txFull[txW] = 1;
   txW ^= 1u;
-  Link_TxPump();
+  TxPump();
 }
 
 void Link_Ack(uint8_t idx)
@@ -82,6 +139,15 @@ void Link_Nack(uint8_t idx)
 {
   uint8_t *f = Link_TxAlloc();
   if (f) { f[1] = NACK; f[2] = idx; Link_TxFrame(f, 2); }
+}
+
+uint8_t Link_FrameAt(const uint8_t *h, uint16_t len)
+{
+  uint8_t c = 0;
+  uint16_t i;
+
+  for (i = 1; i + 2u < len; i++) c += h[i];
+  return h[len - 2u] == ETX && h[len - 1u] == c;
 }
 
 /* ---------- 프레임 해석 (책: STX '0' 채널 ... ETX CHK) ---------- */
@@ -102,9 +168,8 @@ uint8_t Link_RxParse(void)
   }
   if (len == 0u || n < len) {                     /* 아직 도착 중 (LINK_LEN_MORE 도 여기로) */
     if (!waiting) { waiting = 1; t0 = HAL_GetTick(); }
-    else if (HAL_GetTick() - t0 > FRAME_TIMEOUT_MS) {   /* 끊긴 프레임/PC 재시작: 비우고 다운로드도 끝내 다시 맞춘다 */
+    else if (HAL_GetTick() - t0 > FRAME_TIMEOUT_MS) {   /* 끊긴 프레임: 큐만 비운다. 업로드는 PC 가 확인된 다음 번호부터 재전송 */
       QueueDrop(n);
-      App_OnTimeout();
       waiting = 0;
       return 1;
     }
@@ -119,7 +184,7 @@ uint8_t Link_RxParse(void)
   }
   if (c != frm[len - 1u]) { QueueDrop(len); return 1; }   /* 깨진 프레임: 응답 없이 버려 PC 가 재전송하게 한다 */
   ok = App_Dispatch(frm);
-  if (ok) QueueDrop(len);
+  if (ok) { QueueDrop(len); lastAct = HAL_GetTick(); }
   return ok;
 }
 

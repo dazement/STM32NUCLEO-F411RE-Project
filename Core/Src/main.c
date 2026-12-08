@@ -126,7 +126,7 @@ int main(void)
     uint8_t did;
 
     gEvent = 0;
-    Link_TxPump();
+    Link_Poll();
     did = Link_RxParse();
     did |= App_Poll();
     __disable_irq();

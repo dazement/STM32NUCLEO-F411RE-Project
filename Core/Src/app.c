@@ -24,6 +24,10 @@ static uint32_t gqHead, gqTail;
 
 static uint8_t idBuf[4], idPending;
 
+/* 업로드 중인 PC 는 '0''8' 만 보낸다. 다른 명령이 왔다 = PC 가 업로드 도중 사라졌다가 새로 연결.
+ * 시간 초과로는 업로드를 취소하지 않으므로 여기서 남은 업로드를 버린다 (쓰던 페이지는 DlStep 이 마무리) */
+static void NewSession(void);
+
 static uint32_t Be32(const uint8_t *p)   /* 책의 FileSize 조립은 [9]<<16 오타가 있었음 */
 {
   return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
@@ -32,7 +36,8 @@ static uint32_t Be32(const uint8_t *p)   /* 책의 FileSize 조립은 [9]<<16 �
 /* ---------- Ch0: JEDEC ID (배선 확인) ---------- */
 static uint8_t Ch0Func(void)
 {
-  if (dl.active || rb.state || idPending) { Link_Nack('0'); return 1; }
+  NewSession();
+  if (rb.state || idPending) { Link_Nack('0'); return 1; }
   if (Flash_Busy()) return 0;
   if (Flash_ReadID(idBuf) != HAL_OK) Link_Nack('0');
   else idPending = 1;
@@ -60,14 +65,20 @@ static void DlAbort(void)
   memset(pageFull, 0, sizeof pageFull);   /* 쓰고 있던 페이지는 DlStep 이 끝까지 마무리 */
 }
 
-/* 시작 프레임 앞부분: STX '0''8' 0x20 0x31 0x00 */
-static uint8_t IsStart(const uint8_t *f)
+static void NewSession(void)
 {
-  return f[3] == 0x20u && f[4] == 0x31u && f[5] == 0u;
+  if (dl.active) DlAbort();
 }
 
-/* linger 중 262 B 데이터 프레임으로 볼 것: 마지막 번호의 중복만.
- * shortcut: 마지막 번호가 0x20 이고 마지막 페이지가 31 00 으로 시작하면 시작 프레임과 구분 못 함 → 그 중복은 응답 못 받고 PC 가 실패 처리 */
+/* 16 B 시작 프레임인가: STX '0''8' 0x20 0x31 0x00 Addr[4] Size[4] ETX CHK (앞 16 B 만 봄).
+ * 업로드 중에도 PC 재시작/시작 ACK 유실 재전송을 알아보려고 ETX·CHK 까지 확인한다.
+ * 데이터 프레임이 이것과 헷갈리려면 번호 0x20 + 데이터 앞 2 B + 11 번째 ETX + 체크섬까지 맞아야 함 (약 2^-40) */
+static uint8_t IsStart(const uint8_t *f)
+{
+  return f[3] == 0x20u && f[4] == 0x31u && f[5] == 0u && Link_FrameAt(f, 16u);
+}
+
+/* linger 중 262 B 데이터 프레임으로 볼 것: 마지막 번호의 중복만 */
 static uint8_t IsLastDup(const uint8_t *f)
 {
   return dl.linger && f[3] == dl.pre && !IsStart(f);
@@ -150,7 +161,8 @@ static void GqPut(const uint8_t *p, uint32_t n)
 
 static uint8_t Ch9Func(const uint8_t *f)
 {
-  if (dl.active || rb.state || idPending) { Link_Nack('9'); return 1; }
+  NewSession();
+  if (rb.state || idPending) { Link_Nack('9'); return 1; }
   if (Flash_Busy()) return 0;
   rb.base = Be32(f + 3);
   if (rb.base > FLASH_BYTES - BMP_HDR || Flash_Read(rb.base, row[0], BMP_HDR) != HAL_OK) { Link_Nack('9'); return 1; }
@@ -224,16 +236,29 @@ static uint8_t RbStep(void)
   return did;
 }
 
+/* ---------- Ch7: baud 전환 '0''7' Baud[4] Over8 ---------- */
+static uint8_t Ch7Func(const uint8_t *f)
+{
+  uint32_t baud = Be32(f + 3);
+
+  NewSession();
+  if (rb.state || idPending || !Link_BaudOk(baud, f[7])) { Link_Nack('7'); return 1; }
+  Link_Ack('7');                             /* ACK 는 지금 baud 로, 다 나간 뒤 Link_Poll 이 전환 */
+  Link_SetBaud(baud, f[7]);
+  return 1;
+}
+
 /* ---------- uart_link 훅 ---------- */
 uint16_t App_FrameLen(const uint8_t *h, uint16_t n)
 {
   switch (h[2]) {
   case '0': return 5u;                                 /* STX '0''0' ETX CHK */
+  case '7': return 10u;                                /* STX '0''7' Baud[4] Over8 ETX CHK */
   case '8':                                            /* 데이터 262 / 시작 16 (0x20 0x31 idx Addr[4] Size[4]) */
-    if (dl.active) return LINK_FRAME_MAX;
-    if (!dl.linger) return 16u;
+    if (!dl.active && !dl.linger) return 16u;
     if (n < LINK_PEEK) return LINK_LEN_MORE;
-    return IsLastDup(h) ? LINK_FRAME_MAX : 16u;
+    if (IsStart(h)) return 16u;
+    return (dl.active || IsLastDup(h)) ? LINK_FRAME_MAX : 16u;
   case '9': return 9u;                                 /* STX '0''9' Addr[4] ETX CHK */
   default:  return 0u;
   }
@@ -243,17 +268,17 @@ uint8_t App_Dispatch(const uint8_t *f)
 {
   switch (f[2]) {
   case '0': return Ch0Func();
+  case '7': return Ch7Func(f);
   case '8':
+    if (IsStart(f)) {                        /* 업로드 중 새 시작 = PC 재시작 또는 시작 ACK 유실: 지금 것을 버리고 새로 */
+      if (dl.active) DlAbort();
+      return Ch8Start(f);                    /* 쓰던 페이지가 끝날 때까지 0 (큐에 둠) */
+    }
     if (dl.active) return Ch8Data(f);
     if (IsLastDup(f)) { Link_Ack(dl.pre); return 1; }   /* 마지막 ACK 가 사라짐: 다시 쓰지 않고 ACK 만 */
     return Ch8Start(f);
   default:  return Ch9Func(f);
   }
-}
-
-void App_OnTimeout(void)
-{
-  DlAbort();
 }
 
 uint8_t App_Poll(void)

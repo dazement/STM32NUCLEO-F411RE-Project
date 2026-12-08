@@ -10,6 +10,9 @@
 
 run 결과는 pc/results/timings.csv 에 한 줄씩 쌓이고, 받은 흑백 BMP 는 pc/results/<이름>_gray.bmp.
 
+baud: 보드는 115200 으로 부팅한다. 모든 명령은 115200 으로 연결을 확인한 뒤 '0''7' 로 --baud(기본 921600)로
+바꾸고, 끝나면 115200 으로 되돌린다. 2 Mbaud 등은 --over8 (USART oversampling 8) 로도 쓸 수 있다.
+
 Windows 는 PORT 자리에 COM5 처럼 (장치 관리자 → 포트 → STLink Virtual COM Port).
 pip3 install pyserial 필요 (test 는 불필요).
 """
@@ -29,6 +32,8 @@ FLASH_BYTES = 4 << 20
 BMP_HDR = 54
 GRAY_HDR = 54 + 256 * 4
 ROW_MAX = 6144                                       # 펌웨어 app.c 의 한 행 버퍼 크기
+BOOT_BAUD = 115200                                   # 펌웨어 MX_USART2_UART_Init (부팅)
+REVERT_S = 5.0                                       # 펌웨어 LINK_REVERT_MS: 조용하면 부팅 baud 로 돌아감
 WINDOW_MAX = 32                                      # 펌웨어 RX 큐 16 KB 에 262 B 프레임 32 개(8.4 KB)는 넉넉히 들어감
 RESULTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'results')
 CSV_FIELDS = ['time', 'label', 'baud', 'window', 'file', 'bytes', 'upload_s', 'retx', 'gray_s', 'total_s', 'result', 'note']
@@ -114,6 +119,58 @@ def ident(port):
         raise LinkError(f'응답 이상: {p}')
     ok = p[2:] == b'\xef\x40\x16'
     print('JEDEC ID', p[2:].hex(' '), '(W25Q32 OK)' if ok else '(ef 40 16 이어야 함: 배선/전원 확인)')
+
+
+def ping(port, timeout=0.5):
+    """'0''0' (JEDEC ID) 에 올바른 응답이 오면 True. baud 가 맞는지 확인용."""
+    port.reset_input_buffer()
+    port.write(frame(b'00'))
+    end = time.monotonic() + timeout
+    while (left := end - time.monotonic()) > 0:
+        p = read_frame(port, left)
+        if p is None:
+            return False
+        if p[:2] == b'00':
+            return True
+    return False
+
+
+def set_baud(port, baud, over8=False):
+    """지금 연결된 baud 에서 '0''7' Baud[4] Over8 을 보내 바꾸고, 새 baud 에서 응답을 확인한다."""
+    port.reset_input_buffer()
+    port.write(frame(b'07' + baud.to_bytes(4, 'big') + bytes([int(over8)])))
+    try:
+        if not wait_ack(port, ord('7'), 1.0):
+            raise LinkError(f'baud {baud} 요청 ACK 없음')
+    except LinkError as e:
+        raise LinkError(f'baud {baud}{" over8" if over8 else ""} 거부 또는 응답 없음 ({e})')
+    port.flush()
+    port.baudrate = baud                             # MCU 는 ACK 를 다 보낸 뒤 바꾼다
+    time.sleep(0.02)
+    if not ping(port):
+        raise LinkError(f'{baud} baud 에서 응답 없음 (보드는 {REVERT_S:.0f} s 뒤 {BOOT_BAUD} 로 돌아감)')
+
+
+def connect(port, baud, over8=False, revert_s=REVERT_S):
+    """보드와 baud 맞추기. 지난 실행이 다른 baud 로 남겨 뒀으면 보드가 부팅 baud 로 돌아올 때까지 기다린다."""
+    port.baudrate = BOOT_BAUD
+    if not ping(port):
+        print(f'{BOOT_BAUD} 응답 없음: 보드가 다른 baud 에 남아 있으면 {revert_s:.0f} s 뒤 돌아옴, 기다림...')
+        time.sleep(revert_s + 0.5)
+        if not ping(port, 1.0):
+            raise LinkError(f'{BOOT_BAUD} baud 에서 응답 없음 (배선/포트/펌웨어 확인, 보드 리셋)')
+    if baud != BOOT_BAUD or over8:
+        set_baud(port, baud, over8)
+
+
+def disconnect(port):
+    """보드를 부팅 baud 로 돌려놓는다 (다음 실행이 기다리지 않게). 실패해도 보드가 알아서 돌아간다."""
+    if port.baudrate == BOOT_BAUD:
+        return
+    try:
+        set_baud(port, BOOT_BAUD)
+    except LinkError:
+        pass
 
 
 def upload(port, data, addr, window=8, timeout=2.0, tries=5):
@@ -424,13 +481,29 @@ class FakeMcu:
                 self.rx += frame(b'09' + (k // PAGE).to_bytes(2, 'big') + bytes(g[k:k + PAGE]).ljust(PAGE, b'\0'))
 
 
+def command(a, port):
+    if a.cmd == 'id':
+        ident(port)
+    elif a.cmd == 'upload':
+        upload(port, open(a.file, 'rb').read(), a.addr, a.window)
+    elif a.cmd == 'gray':
+        gray(port, a.file, a.addr)
+    else:
+        stem = os.path.splitext(os.path.basename(a.file))[0]
+        out = a.out or os.path.join(RESULTS, stem + '_gray.bmp')
+        os.makedirs(os.path.dirname(out) or '.', exist_ok=True)
+        if not run(port, a.file, a.addr, a.baud, a.label or stem, out, a.csv, a.window):
+            sys.exit(1)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('port', help='예: /dev/cu.usbmodem1103, COM5, 또는 test')
     ap.add_argument('cmd', nargs='?', choices=['id', 'upload', 'gray', 'run'])
     ap.add_argument('file', nargs='?')
     ap.add_argument('--addr', type=lambda s: int(s, 0), default=0)
-    ap.add_argument('--baud', type=int, default=115200)
+    ap.add_argument('--baud', type=int, default=921600, help=f'연결 뒤 바꿀 baud (부팅은 {BOOT_BAUD})')
+    ap.add_argument('--over8', action='store_true', help='USART oversampling 8 (예: 2000000)')
     ap.add_argument('--window', type=int, default=8, help=f'upload/run: ACK 없이 보낼 최대 프레임 수 (1..{WINDOW_MAX}, 1 = stop-and-wait)')
     ap.add_argument('--label', help='run: csv 에 남길 이름 (기본: 파일 이름)')
     ap.add_argument('--out', help='run: 받은 흑백 BMP 경로 (기본: pc/results/<이름>_gray.bmp)')
@@ -442,19 +515,12 @@ def main():
         ap.error('cmd 와 file 이 필요')
     import serial                                    # test 는 pyserial 없이 돌도록 여기서 import
     try:
-        with serial.Serial(a.port, a.baud, timeout=0.05) as port:
-            if a.cmd == 'id':
-                ident(port)
-            elif a.cmd == 'upload':
-                upload(port, open(a.file, 'rb').read(), a.addr, a.window)
-            elif a.cmd == 'gray':
-                gray(port, a.file, a.addr)
-            else:
-                stem = os.path.splitext(os.path.basename(a.file))[0]
-                out = a.out or os.path.join(RESULTS, stem + '_gray.bmp')
-                os.makedirs(os.path.dirname(out) or '.', exist_ok=True)
-                if not run(port, a.file, a.addr, a.baud, a.label or stem, out, a.csv, a.window):
-                    sys.exit(1)
+        with serial.Serial(a.port, BOOT_BAUD, timeout=0.05) as port:
+            try:
+                connect(port, a.baud, a.over8)
+                command(a, port)
+            finally:
+                disconnect(port)
     except (LinkError, ValueError) as e:
         sys.exit(str(e))
 
