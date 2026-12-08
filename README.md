@@ -79,6 +79,10 @@ python3 pc/bmp_link.py test
 cd pc && clang -I../Core/Inc test_bmp_gray.c ../Core/Src/bmp_gray.c -o /tmp/t && /tmp/t
 ```
 
+```bash
+python3 pc/test_gray_match.py   # 펌웨어 bmp_gray.c 와 run 의 PC 기준값이 같은 바이트인지 (BMP 49개)
+```
+
 ## 통신 규약
 
 프레임: `STX(0x02) payload ETX(0x03) CHK`. CHK 는 payload 바이트 합의 하위 8비트.
