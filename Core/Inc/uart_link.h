@@ -7,6 +7,8 @@
 
 #define LINK_FRAME_MAX 262u    /* 가장 긴 수신 프레임: STX '0''8' idx data[256] ETX CHK */
 #define LINK_TX_MAX    264u    /* 가장 긴 송신 프레임: STX '0''9' idxH idxL data[256] ETX CHK = 263 */
+#define LINK_PEEK      6u      /* App_FrameLen 에 보여 주는 프레임 앞부분 바이트 수 */
+#define LINK_LEN_MORE  0xFFFFu /* App_FrameLen: 앞부분이 더 와야 길이를 정할 수 있음 */
 
 HAL_StatusTypeDef Link_Start(UART_HandleTypeDef *huart);   /* DMA 수신 시작 */
 void     Link_TxPump(void);                 /* 채워진 TX 버퍼가 있고 UART 가 비면 DMA 송신 시작 */
@@ -18,7 +20,9 @@ void     Link_Ack(uint8_t idx);
 void     Link_Nack(uint8_t idx);
 
 /* app.c 가 구현하는 훅 */
-uint16_t App_FrameLen(uint8_t ch);          /* 채널 ch 의 전체 프레임 길이, 0 = 모르는 채널 */
+/* 프레임 전체 길이. h = 프레임 앞 n 바이트 (h[0] = STX, h[1] = '0', h[2] = 채널, 3 <= n <= LINK_PEEK).
+ * 0 = 모르는 채널, LINK_LEN_MORE = n < LINK_PEEK 라 아직 못 정함 */
+uint16_t App_FrameLen(const uint8_t *h, uint16_t n);
 uint8_t  App_Dispatch(const uint8_t *f);    /* 체크섬 통과한 프레임. 0 = 아직 처리 못함(큐에 남겨 다음에 다시) */
 void     App_OnTimeout(void);               /* 프레임이 FRAME_TIMEOUT_MS 넘게 끊김 */
 

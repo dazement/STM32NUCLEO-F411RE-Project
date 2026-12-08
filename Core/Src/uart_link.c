@@ -7,7 +7,7 @@
 #define ACK  0x79u
 #define NACK 0x1Fu
 #define RXDMA_SIZE 512u        /* circular: HT/TC 인터럽트가 256 B 씩 반으로 나눔 = RX 핑퐁 */
-#define Q_SIZE     2048u       /* 2의 거듭제곱 */
+#define Q_SIZE     16384u      /* 2의 거듭제곱. 슬라이딩 윈도우: 262 B 프레임 W 개가 한꺼번에 와도 담음 (W <= 32 → 8.4 KB) */
 #define FRAME_TIMEOUT_MS 200u
 
 static UART_HandleTypeDef *hu;
@@ -90,16 +90,17 @@ uint8_t Link_RxParse(void)
   static uint32_t t0;
   static uint8_t waiting;
   uint16_t n, i, len = 0;
-  uint8_t c = 0, ok;
+  uint8_t c = 0, ok, h[LINK_PEEK];
 
   while (QueueCount() && QueuePeek(0) != STX) QueueDrop(1);
   n = QueueCount();
   if (n == 0u) { waiting = 0; return 0; }
   if (n >= 3u) {
-    len = (QueuePeek(1) == '0') ? App_FrameLen(QueuePeek(2)) : 0u;
+    for (i = 0; i < LINK_PEEK && i < n; i++) h[i] = QueuePeek(i);
+    len = (h[1] == '0') ? App_FrameLen(h, i) : 0u;
     if (len == 0u) { QueueDrop(1); return 1; }    /* STX 로 보인 잡음: 다시 맞춤 */
   }
-  if (len == 0u || n < len) {                     /* 아직 도착 중 */
+  if (len == 0u || n < len) {                     /* 아직 도착 중 (LINK_LEN_MORE 도 여기로) */
     if (!waiting) { waiting = 1; t0 = HAL_GetTick(); }
     else if (HAL_GetTick() - t0 > FRAME_TIMEOUT_MS) {   /* 끊긴 프레임/PC 재시작: 비우고 다운로드도 끝내 다시 맞춘다 */
       QueueDrop(n);

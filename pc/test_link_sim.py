@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""PC(bmp_link.py) ↔ MCU(실제 Core/Src/uart_link.c + app.c + bmp_gray.c) 프로토콜 호스트 테스트.
+
+펌웨어 C 코드를 HAL/플래시 대역(pc/sim)과 함께 공유 라이브러리로 빌드하고, 가짜 시리얼로 이어서
+프레임 손실, 깨진 바이트, 지연(PC 시간 초과보다 긴 것 포함)을 넣은 채 upload → gray 를 돌린다.
+확인: 업로드가 끝나면 플래시 내용 == 파일, 흑백 결과 == gray_reference.
+
+  python3 pc/test_link_sim.py            # cc(clang/gcc) 필요, 수십 초
+"""
+import collections
+import contextlib
+import ctypes
+import io
+import os
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+import bmp_link as L
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+TIMEOUT = 0.25          # 테스트용 PC 시간 초과 (보드는 2 s). MCU 의 200 ms 끊긴 프레임 처리보다 길게
+
+
+def build(d):
+    lib = os.path.join(d, 'libsim.so')
+    src = [os.path.join(HERE, 'sim/sim.c')] + [os.path.join(ROOT, 'Core/Src', f) for f in ('uart_link.c', 'app.c', 'bmp_gray.c')]
+    # pc/sim 을 먼저: main.h / stm32f4xx_hal.h 대역이 Core/Inc 의 진짜보다 먼저 잡힌다
+    subprocess.run([os.environ.get('CC', 'cc'), '-shared', '-fPIC', '-O1', '-Wall', '-Wextra', '-Werror',
+                    '-I' + os.path.join(HERE, 'sim'), '-I' + os.path.join(ROOT, 'Core/Inc')] + src + ['-o', lib], check=True)
+    return lib
+
+
+class Mcu:
+    """시뮬레이션 MCU 하나. 펌웨어 상태가 전역 static 이라 인스턴스마다 라이브러리 사본을 따로 연다."""
+    count = 0
+
+    def __init__(self, lib, d, page_us=400, erase_us=40000):
+        Mcu.count += 1
+        path = os.path.join(d, f'libsim{Mcu.count}.so')
+        shutil.copy(lib, path)
+        self.c = ctypes.CDLL(path)
+        self.c.sim_mem.restype = ctypes.c_void_p
+        self.c.sim_stat.restype = ctypes.c_uint32
+        assert self.c.sim_init(page_us, erase_us) == 0
+        self.out = ctypes.create_string_buffer(512)
+        self.did = ctypes.c_int()
+
+    def rx(self, b):
+        self.c.sim_rx(b, len(b))
+
+    def run(self):
+        """잠들 때까지(할 일 없음) main 루프를 돌리고, 그동안 보낸 프레임 목록 반환."""
+        frames = []
+        for _ in range(100000):
+            n = self.c.sim_step(self.out, ctypes.byref(self.did))
+            if n:
+                frames.append(self.out.raw[:n])
+            if not self.did.value:
+                break
+        return frames
+
+    def flash(self, addr, n):
+        return ctypes.string_at(self.c.sim_mem() + addr, n)
+
+    def stat(self, k):
+        return self.c.sim_stat(k)
+
+
+class LossySerial:
+    """pyserial 처럼 쓰는 가짜 포트. 양방향 모두 프레임(= write 한 번 / TX DMA 한 번) 단위로
+    drop: 통째로 사라짐, corrupt: 길이는 그대로 바이트 하나 뒤집힘, delay: 늦게 도착(뒤 프레임도 순서대로 밀림).
+    burst: 한 번 손실이 나면 이어서 몇 개 더 잃음."""
+
+    def __init__(self, mcu, rng, drop=0.0, corrupt=0.0, delay=0.0, delay_s=0.0, burst=0):
+        self.mcu, self.rng = mcu, rng
+        self.drop, self.corrupt, self.delay, self.delay_s, self.burst = drop, corrupt, delay, delay_s, burst
+        self.to_mcu, self.to_pc = collections.deque(), collections.deque()
+        self.rxbuf = bytearray()
+        self.burst_left = {'tx': 0, 'rx': 0}
+        self.stats = collections.Counter()
+
+    def _channel(self, q, f, way):
+        if self.burst_left[way] > 0 or self.rng.random() < self.drop:
+            if self.burst_left[way] > 0:
+                self.burst_left[way] -= 1
+            else:
+                self.burst_left[way] = self.burst
+            self.stats[way + '_drop'] += 1
+            return
+        if self.rng.random() < self.corrupt:
+            f = bytearray(f)
+            f[self.rng.randrange(len(f))] ^= 1 << self.rng.randrange(8)
+            f = bytes(f)
+            self.stats[way + '_corrupt'] += 1
+        due = time.monotonic()
+        if self.rng.random() < self.delay:
+            due += self.delay_s
+            self.stats[way + '_delay'] += 1
+        if q and q[-1][0] > due:                      # 직렬 회선: 앞 프레임보다 먼저 도착할 수 없음
+            due = q[-1][0]
+        q.append((due, f))
+
+    def _pump(self):
+        now = time.monotonic()
+        got = False
+        while self.to_mcu and self.to_mcu[0][0] <= now:
+            self.mcu.rx(self.to_mcu.popleft()[1])
+            got = True
+        for f in self.mcu.run():
+            self._channel(self.to_pc, f, 'rx')
+        while self.to_pc and self.to_pc[0][0] <= now:
+            self.rxbuf += self.to_pc.popleft()[1]
+        return got
+
+    def write(self, f):
+        self._channel(self.to_mcu, bytes(f), 'tx')
+        self._pump()
+
+    def read(self, n):
+        end = time.monotonic() + 0.005               # 실제 포트의 짧은 읽기 timeout 자리
+        while True:
+            self._pump()
+            if self.rxbuf:
+                b = bytes(self.rxbuf[:n])
+                del self.rxbuf[:n]
+                return b
+            if time.monotonic() > end:
+                return b''
+            time.sleep(0.0002)
+
+    def reset_input_buffer(self):
+        self._pump()
+        self.rxbuf.clear()
+
+    def clean(self):
+        self.drop = self.corrupt = self.delay = 0.0
+        self.burst_left = {'tx': 0, 'rx': 0}
+
+
+def check_upload(lib, d, name, data, addr, window, **faults):
+    """손실을 넣은 채 업로드 → 플래시 확인. 반환: (재전송 수, 채널 통계)"""
+    mcu = Mcu(lib, d)
+    port = LossySerial(mcu, random.Random(name), **faults)
+    with contextlib.redirect_stdout(io.StringIO()):
+        dt, retx = L.upload(port, data, addr, window, timeout=TIMEOUT, tries=8)
+    port.clean()
+    t = time.monotonic() + 0.5                       # 마지막 ACK 뒤엔 남은 쓰기가 없어야 하지만, 혹시 몰라 조금 기다려 봄
+    while time.monotonic() < t and mcu.flash(addr, len(data)) != data:
+        port._pump()
+        time.sleep(0.001)
+    got = mcu.flash(addr, len(data))
+    assert got == data, f'{name}: 플래시 내용 다름 (첫 차이 {next(i for i in range(len(data)) if got[i] != data[i])})'
+    assert mcu.stat(2) == 0, f'{name}: 잘못된 주소로 쓰기'
+    pages = (len(data) + 255) // 256
+    assert mcu.stat(0) == pages, f'{name}: 페이지 쓰기 {mcu.stat(0)} 번 != {pages} (중복 쓰기?)'
+    return mcu, port, dt, retx
+
+
+def main():
+    rng = random.Random(7)
+    w, h = 97, -61                                   # 패딩 있는 폭, top-down. 약 18 KB = 70 프레임 (번호 255 → 0 넘김은 아래 큰 파일로)
+    bmp = L.make_bmp(w, h, bytes(rng.getrandbits(8) for _ in range(w * abs(h) * 3)))
+    big = bytes(rng.getrandbits(8) for _ in range(300 * 256 + 77))   # 301 프레임: idx 가 255 → 0 으로 넘어감, 마지막은 짧음
+    with tempfile.TemporaryDirectory() as d:
+        lib = build(d)
+        results = []
+
+        def case(name, data, addr, window, **faults):
+            t = time.monotonic()
+            mcu, port, dt, retx = check_upload(lib, d, name, data, addr, window, **faults)
+            s = dict(port.stats)
+            results.append((name, window, retx, s, time.monotonic() - t))
+            return mcu, port, retx, s
+
+        # 1) 손실 없음: window 1/4/8/16/32 모두 재전송 0
+        for win in (1, 4, 8, 16, 32):
+            _, _, retx, _ = case(f'clean w{win}', big, 0x2000, win)
+            assert retx == 0, f'손실 없는데 재전송 {retx}'
+
+        # 2) 프레임 손실 (PC→MCU 데이터, MCU→PC ACK 모두), 깨진 바이트, 연속 손실
+        for win in (1, 4, 8, 16):
+            _, _, retx, s = case(f'drop10% w{win}', big, 0x2000, win, drop=0.10)
+            assert retx > 0 and s.get('tx_drop') and s.get('rx_drop')
+        case('corrupt8% w8', big, 0x2000, 8, corrupt=0.08)
+        case('burst w8', big, 0x2000, 8, drop=0.03, burst=4)
+
+        # 3) 지연: 일부 프레임이 PC 시간 초과보다 늦게 도착 → 불필요한 재전송, 늦은 중복 ACK, 옛 프레임 재도착
+        case('delay w8', big, 0x2000, 8, delay=0.05, delay_s=TIMEOUT * 1.4)
+        case('delay+drop w16', big, 0x2000, 16, drop=0.05, delay=0.05, delay_s=TIMEOUT * 1.4)
+
+        # 4) 마지막 ACK 만 잃기: 업로드가 끝난 MCU 가 마지막 프레임 재전송에 ACK 만 다시 보내야 함 (linger)
+        mcu = Mcu(lib, d)
+        port = LossySerial(mcu, random.Random(1))
+        orig = port._channel
+        last = (len(big) + 255) // 256 & 0xFF          # 301 & 0xFF = 45: 45 번째 프레임 ACK 다음, 두 번째로 오는 ACK 45 가 마지막
+        seen, lost = [], []
+
+        def lose_last_ack(q, f, way):
+            if way == 'rx' and f[1:3] == bytes([L.ACK, last]):
+                seen.append(f)
+                if len(seen) == 2:
+                    lost.append(f)
+                    return
+            orig(q, f, way)
+        port._channel = lose_last_ack
+        with contextlib.redirect_stdout(io.StringIO()):
+            _, retx = L.upload(port, big, 0x2000, 8, timeout=TIMEOUT)
+        assert lost and retx == 1 and len(seen) == 3 and mcu.flash(0x2000, len(big)) == big and mcu.stat(0) == 301
+        results.append(('lose last ACK w8', 8, retx, {'rx_drop': 1}, 0))
+        # 그 뒤 새 업로드(시작 프레임)도 바로 받아야 함
+        with contextlib.redirect_stdout(io.StringIO()):
+            _, retx = L.upload(port, big[:1000], 0x10000, 8, timeout=TIMEOUT)
+        assert retx == 0 and mcu.flash(0x10000, 1000) == big[:1000]
+
+        # 5) run 전체 (upload → 실제 app.c/bmp_gray.c 흑백 → 비교 → CSV): 손실 넣고 PASS
+        mcu = Mcu(lib, d)
+        port = LossySerial(mcu, random.Random(5), drop=0.05, delay=0.03, delay_s=TIMEOUT * 1.4)
+        src, out, log = os.path.join(d, 'in.bmp'), os.path.join(d, 'out.bmp'), os.path.join(d, 't.csv')
+        open(src, 'wb').write(bmp)
+        real_recv = L.gray_recv
+
+        def recv_clean(p, a):                        # MCU→PC 흑백은 재전송이 없으니(README 제한) 이 구간은 손실 없이
+            p.clean()
+            return real_recv(p, a)
+        L.gray_recv = recv_clean
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                ok = L.run(port, src, 0x1000, 115200, 'sim', out, log, window=8, timeout=TIMEOUT)
+        finally:
+            L.gray_recv = real_recv
+        assert ok and open(out, 'rb').read() == L.gray_reference(bmp)
+        row = open(log, encoding='utf-8').read().splitlines()[1].split(',')
+        assert row[3] == '8' and row[10] == 'PASS', row
+        results.append(('run (gray via app.c)', 8, int(row[7]), dict(port.stats), 0))
+
+    print(f'{"case":24} {"win":>3} {"retx":>5} {"sec":>5}  faults')
+    for name, win, retx, s, dt in results:
+        print(f'{name:24} {win:>3} {retx:>5} {dt:5.1f}  ' + ' '.join(f'{k}={v}' for k, v in sorted(s.items())))
+    print(f'link sim OK: {len(results)} cases')
+
+
+if __name__ == '__main__':
+    main()

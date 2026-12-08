@@ -1,0 +1,24 @@
+/* 호스트 시뮬레이션용 HAL 대역: uart_link.c / app.c 가 쓰는 것만. 실제 동작은 sim.c */
+#ifndef STM32F4XX_HAL_H
+#define STM32F4XX_HAL_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+typedef enum { HAL_OK = 0, HAL_ERROR = 1, HAL_BUSY = 2, HAL_TIMEOUT = 3 } HAL_StatusTypeDef;
+
+#define HAL_UART_STATE_READY 0x20u
+
+typedef struct {
+  uint32_t gState, RxState;
+} UART_HandleTypeDef;
+
+uint32_t HAL_GetTick(void);
+HAL_StatusTypeDef HAL_UART_Transmit_DMA(UART_HandleTypeDef *huart, const uint8_t *p, uint16_t n);
+HAL_StatusTypeDef HAL_UARTEx_ReceiveToIdle_DMA(UART_HandleTypeDef *huart, uint8_t *p, uint16_t n);
+
+void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size);
+void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart);
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart);
+
+#endif

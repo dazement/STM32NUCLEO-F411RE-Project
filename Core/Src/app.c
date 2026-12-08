@@ -7,11 +7,13 @@
 
 #define ROW_MAX    6144u       /* shortcut: 24-bit 한 행 6144 B(폭 2048 px)까지만. 더 넓은 이미지는 행을 나눠 읽도록 바꿀 것 */
 #define GQ_SIZE    8192u       /* 2의 거듭제곱: 회색 헤더 1078 B + 행 여러 개 */
+#define PAGE_RING  16u         /* 2의 거듭제곱: 받은 페이지를 플래시에 쓰기 전까지 담는 링 (섹터 지우는 동안 PC 윈도우를 받아 둠) */
 
-static struct { uint8_t active, finishing, pre; uint32_t addr, left; } dl;
-static uint8_t page[2][FLASH_HDR + FLASH_PAGE];
-static uint32_t pageAddr[2];
-static uint8_t pageFull[2], pageW, pageR, pageWriting;
+/* linger: 업로드가 끝난 뒤에도 마지막 번호(pre)를 기억. 마지막 ACK 가 사라져 PC 가 마지막 프레임을 다시 보내면 ACK 만 다시 */
+static struct { uint8_t active, finishing, linger, pre; uint32_t addr, left; } dl;
+static uint8_t page[PAGE_RING][FLASH_HDR + FLASH_PAGE];
+static uint32_t pageAddr[PAGE_RING];
+static uint8_t pageFull[PAGE_RING], pageW, pageR, pageWriting;
 
 enum { RB_IDLE, RB_HDR, RB_ROWS };
 static struct { uint8_t state, reading; uint16_t idx; uint32_t base, next, conv; BmpInfo bi; } rb;
@@ -54,8 +56,21 @@ static uint8_t IdStep(void)
 /* ---------- Ch8: PC → 플래시 다운로드 (책 Channel8Func) ---------- */
 static void DlAbort(void)
 {
-  dl.active = dl.finishing = 0;
-  pageFull[0] = pageFull[1] = 0;   /* 쓰고 있던 페이지는 DlStep 이 끝까지 마무리 */
+  dl.active = dl.finishing = dl.linger = 0;
+  memset(pageFull, 0, sizeof pageFull);   /* 쓰고 있던 페이지는 DlStep 이 끝까지 마무리 */
+}
+
+/* 시작 프레임 앞부분: STX '0''8' 0x20 0x31 0x00 */
+static uint8_t IsStart(const uint8_t *f)
+{
+  return f[3] == 0x20u && f[4] == 0x31u && f[5] == 0u;
+}
+
+/* linger 중 262 B 데이터 프레임으로 볼 것: 마지막 번호의 중복만.
+ * shortcut: 마지막 번호가 0x20 이고 마지막 페이지가 31 00 으로 시작하면 시작 프레임과 구분 못 함 → 그 중복은 응답 못 받고 PC 가 실패 처리 */
+static uint8_t IsLastDup(const uint8_t *f)
+{
+  return dl.linger && f[3] == dl.pre && !IsStart(f);
 }
 
 static uint8_t Ch8Start(const uint8_t *f)
@@ -69,7 +84,7 @@ static uint8_t Ch8Start(const uint8_t *f)
     return 1;
   }
   dl.active = 1;
-  dl.finishing = 0;
+  dl.finishing = dl.linger = 0;
   dl.pre = 0;
   dl.addr = addr;
   dl.left = size;
@@ -86,17 +101,19 @@ static uint8_t Ch8Data(const uint8_t *f)
     if (!dl.finishing) Link_Ack(idx);
     return 1;
   }
-  if (idx != (uint8_t)(dl.pre + 1u)) { Link_Nack(idx); DlAbort(); return 1; }   /* 255 → 0 넘김 포함 */
-  if (pageFull[pageW]) return 0;             /* 두 페이지 모두 사용 중(섹터 지우는 중): 큐에 두고 나중에 ACK */
+  /* Go-Back-N: 기다리는 번호(pre+1, 255 → 0 넘김 포함)가 아니면 조용히 버린다.
+   * 앞 프레임이 빠져 건너뛴 것이든 재전송된 옛 프레임이든 PC 가 시간 초과 뒤 확인된 다음 번호부터 다시 보낸다 */
+  if (idx != (uint8_t)(dl.pre + 1u)) return 1;
+  if (pageFull[pageW]) return 0;             /* 링이 가득(섹터 지우는 중): 큐에 두고 나중에 ACK */
   memcpy(page[pageW] + FLASH_HDR, f + 4, FLASH_PAGE);
   pageAddr[pageW] = dl.addr;
   pageFull[pageW] = 1;
-  pageW ^= 1u;
+  pageW = (pageW + 1u) & (PAGE_RING - 1u);
   dl.addr += FLASH_PAGE;
   dl.left -= (dl.left < FLASH_PAGE) ? dl.left : FLASH_PAGE;
   dl.pre = idx;
   if (dl.left == 0u) dl.finishing = 1;       /* 마지막 ACK 는 모든 페이지가 플래시에 들어간 뒤 */
-  else Link_Ack(idx);                        /* 빈 페이지에 복사했으니 바로 ACK → 다음 프레임 수신과 쓰기가 겹친다 */
+  else Link_Ack(idx);                        /* 빈 페이지에 복사했으니 바로 ACK → 다음 프레임 수신과 쓰기가 겹친다 (ACK 는 누적: idx 까지 다 받음) */
   return 1;
 }
 
@@ -106,7 +123,7 @@ static uint8_t DlStep(void)
     if (Flash_Busy()) return 0;
     pageWriting = 0;
     pageFull[pageR] = 0;
-    pageR ^= 1u;
+    pageR = (pageR + 1u) & (PAGE_RING - 1u);
     if (Flash_Error() && dl.active) { DlAbort(); Link_Nack(dl.pre); }
     return 1;
   }
@@ -116,8 +133,9 @@ static uint8_t DlStep(void)
     pageWriting = 1;
     return 1;
   }
-  if (dl.finishing && Link_TxAlloc()) {
+  if (dl.finishing && Link_TxAlloc()) {      /* 링이 비었음 = 모든 페이지가 플래시에 들어감 */
     dl.active = dl.finishing = 0;
+    dl.linger = 1;
     Link_Ack(dl.pre);
     return 1;
   }
@@ -207,11 +225,15 @@ static uint8_t RbStep(void)
 }
 
 /* ---------- uart_link 훅 ---------- */
-uint16_t App_FrameLen(uint8_t ch)
+uint16_t App_FrameLen(const uint8_t *h, uint16_t n)
 {
-  switch (ch) {
+  switch (h[2]) {
   case '0': return 5u;                                 /* STX '0''0' ETX CHK */
-  case '8': return dl.active ? LINK_FRAME_MAX : 16u;   /* 데이터 / 시작(0x20 0x31 idx Addr[4] Size[4]) */
+  case '8':                                            /* 데이터 262 / 시작 16 (0x20 0x31 idx Addr[4] Size[4]) */
+    if (dl.active) return LINK_FRAME_MAX;
+    if (!dl.linger) return 16u;
+    if (n < LINK_PEEK) return LINK_LEN_MORE;
+    return IsLastDup(h) ? LINK_FRAME_MAX : 16u;
   case '9': return 9u;                                 /* STX '0''9' Addr[4] ETX CHK */
   default:  return 0u;
   }
@@ -221,7 +243,10 @@ uint8_t App_Dispatch(const uint8_t *f)
 {
   switch (f[2]) {
   case '0': return Ch0Func();
-  case '8': return dl.active ? Ch8Data(f) : Ch8Start(f);
+  case '8':
+    if (dl.active) return Ch8Data(f);
+    if (IsLastDup(f)) { Link_Ack(dl.pre); return 1; }   /* 마지막 ACK 가 사라짐: 다시 쓰지 않고 ACK 만 */
+    return Ch8Start(f);
   default:  return Ch9Func(f);
   }
 }

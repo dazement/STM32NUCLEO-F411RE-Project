@@ -38,8 +38,10 @@ Core/Inc, Core/Src
   spi_flash.c    W25Q32 드라이버 (인터럽트로 진행하는 논블로킹 상태 머신)
   bmp_gray.c     BMP 헤더 검사, 흑백 헤더 생성, 행 단위 변환 (HAL 없음)
 pc/
-  bmp_link.py    PC 쪽 명령 (id / upload / gray / test)
+  bmp_link.py    PC 쪽 명령 (id / upload / gray / run / test)
   test_bmp_gray.c  bmp_gray.c 호스트 단위 테스트
+  test_gray_match.py + gray_file.c   bmp_gray.c == run 의 PC 기준값 확인
+  test_link_sim.py + sim/            실제 uart_link.c/app.c 를 PC 에서 돌려 손실·지연 속 프로토콜 확인
 FinalProject.ioc   STM32CubeMX 설정
 ```
 
@@ -81,7 +83,11 @@ cd pc && clang -I../Core/Inc test_bmp_gray.c ../Core/Src/bmp_gray.c -o /tmp/t &&
 
 ```bash
 python3 pc/test_gray_match.py   # 펌웨어 bmp_gray.c 와 run 의 PC 기준값이 같은 바이트인지 (BMP 49개)
+python3 pc/test_link_sim.py     # 업로드 Go-Back-N: 프레임 손실/깨짐/지연을 넣고 플래시 내용 확인 (약 1.5분)
 ```
+
+`test_link_sim.py` 는 `Core/Src/uart_link.c`, `app.c`, `bmp_gray.c` 를 `pc/sim/` 의 HAL·플래시 대역과 함께
+PC 용 라이브러리로 빌드한다. 플래시 대역은 NOR 처럼 동작하고(지우지 않고 쓰면 값이 틀림) 쓰기·지우기 시간을 흉내 낸다.
 
 ## 통신 규약
 
@@ -91,7 +97,7 @@ python3 pc/test_gray_match.py   # 펌웨어 bmp_gray.c 와 run 의 PC 기준값�
 |---|---|---|
 | `'0''0'` JEDEC ID | `'0' '0'` | `'0' '0' id[3]` |
 | `'0''8'` 시작 | `'0' '8' 0x20 0x31 0x00 Addr[4] Size[4]` | ACK 0 |
-| `'0''8'` 데이터 | `'0' '8' idx data[256]` (idx 는 1 부터, 255 다음 0) | ACK idx |
+| `'0''8'` 데이터 | `'0' '8' idx data[256]` (idx 는 1 부터, 255 다음 0) | ACK idx (누적: idx 까지 다 받음) |
 | `'0''9'` 흑백 요청 | `'0' '9' Addr[4]` | ACK `'9'`, 이어서 `'0' '9' idxH idxL data[256]` 반복 |
 
 - ACK = `0x79 idx`, NACK = `0x1F idx`. 주소와 크기는 빅엔디언.
@@ -100,11 +106,16 @@ python3 pc/test_gray_match.py   # 펌웨어 bmp_gray.c 와 run 의 PC 기준값�
 ## 동작 방식
 
 ### 업로드 (PC → 플래시)
-- **Stop-and-Wait 재전송**: PC 는 프레임마다 ACK 를 기다린다. 2초 안에 안 오면 같은 프레임을 다시 보내고, 5번 실패하면 중단한다.
-- MCU 는 체크섬이 틀린 프레임을 응답 없이 버린다. 그러면 PC 가 시간 초과로 다시 보낸다.
-- 이미 받은 번호가 다시 오면 쓰지 않고 ACK 만 다시 보낸다 (ACK 가 사라진 경우).
-- **조기 ACK**: 페이지 버퍼가 2개라, 받은 256 B 를 빈 버퍼에 복사하자마자 ACK 를 보낸다. 다음 프레임을 받는 동안 이전 페이지를 플래시에 쓴다.
+- **슬라이딩 윈도우 (Go-Back-N)**: PC 는 ACK 를 기다리지 않고 확인 안 된 프레임을 최대 W 개(`--window`, 기본 8, 1~32)까지 보낸다.
+  ACK 는 누적이라 ACK idx 를 받으면 idx 까지 확인된 것으로 본다.
+  가장 오래된 미확인 프레임이 2초 안에 확인 안 되면 그 프레임부터 다시 보내고, 진전 없이 5번 넘게 그러면 중단한다.
+  `--window 1` 은 예전 Stop-and-Wait 와 같다. 시작 프레임은 늘 Stop-and-Wait.
+- MCU 는 기다리는 번호(직전 번호 + 1)가 아닌 프레임을 **응답 없이 버린다** (앞 프레임이 빠졌거나 재전송된 옛 프레임). 체크섬이 틀린 프레임도 마찬가지.
+- 직전에 받은 번호가 다시 오면 쓰지 않고 ACK 만 다시 보낸다 (ACK 가 사라진 경우).
+- **조기 ACK**: 페이지 버퍼가 16개 링이라, 받은 256 B 를 빈 버퍼에 복사하자마자 ACK 를 보낸다. 섹터를 지우는 동안에도 윈도우만큼 받아 둔다. 링이 가득 차면 프레임을 RX 큐에 둔 채 ACK 를 미룬다.
 - **마지막 ACK 만은 모든 페이지가 플래시에 들어간 뒤** 보낸다. 따라서 PC 가 마지막 ACK 를 받으면 저장이 끝난 것이다.
+- 업로드가 끝난 뒤에도 마지막 번호를 기억해서, 마지막 ACK 가 사라져 PC 가 마지막 프레임을 다시 보내면 ACK 만 다시 보낸다.
+  이를 위해 링크 계층이 프레임 앞 6 B 를 보고 길이를 정한다 (마지막 프레임 중복 262 B / 새 시작 프레임 16 B).
 
 ### 플래시 드라이버
 - 모든 함수는 전송을 시작만 하고 바로 돌아온다. 다음 단계는 SPI 완료 콜백과 TIM3 인터럽트가 이어서 진행한다.
@@ -126,7 +137,7 @@ python3 pc/test_gray_match.py   # 펌웨어 bmp_gray.c 와 run 의 PC 기준값�
 - 변환 결과는 8 KB 큐에 모았다가 256 B 프레임으로 잘라 보낸다.
 
 ### UART
-- 수신: `HAL_UARTEx_ReceiveToIdle_DMA` 를 512 B circular 로 건다. HT / TC / IDLE 이벤트마다 새 바이트를 2 KB 원형 큐로 옮긴다.
+- 수신: `HAL_UARTEx_ReceiveToIdle_DMA` 를 512 B circular 로 건다. HT / TC / IDLE 이벤트마다 새 바이트를 16 KB 원형 큐로 옮긴다 (윈도우 32 프레임 = 8.4 KB).
 - 송신: 264 B 버퍼 2개 핑퐁. 하나를 DMA 가 보내는 동안 다른 하나를 채운다.
 - UART 오류(ORE/FE/NE)로 수신이 멈추면 다시 시작한다. 잃은 바이트는 PC 재전송으로 복구된다.
 - 프레임이 200 ms 넘게 끊기면 큐를 비우고 진행 중인 업로드를 취소한다.
@@ -140,4 +151,6 @@ python3 pc/test_gray_match.py   # 펌웨어 bmp_gray.c 와 run 의 PC 기준값�
 - 한 행 최대 6144 B (폭 2048 px).
 - 이미지 크기 ≤ 4 MiB − 시작 주소.
 - MCU → PC 방향은 재전송이 없다. 프레임이 빠지면 PC 가 번호 불일치로 중단한다.
-- 115200 baud 에 Stop-and-Wait 라 느리다. 3 MB 업로드는 계산상 5분 이상 걸린다.
+- 115200 baud 자체가 약 11.2 KiB/s 라 3 MB 업로드는 윈도우를 써도 4분 30초 이상 걸린다. 윈도우는 ACK 왕복 대기만 줄인다.
+- 프레임의 일부 바이트만 사라지고(길이가 줄고) 그 뒤로 오는 바이트가 없으면, MCU 가 200 ms 뒤 끊긴 프레임으로 보고 업로드를 취소한다.
+  이후 PC 재전송은 받아들여지지 않아 업로드가 실패한다 (예전 Stop-and-Wait 와 같음). `test_link_sim.py` 는 프레임 단위 손실·깨짐·지연만 넣는다.

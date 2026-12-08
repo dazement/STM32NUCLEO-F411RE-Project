@@ -2,9 +2,9 @@
 """PC <-> NUCLEO-F411RE BMP 파이프라인 (책 Ch7 프레임: STX payload ETX CHK).
 
   python3 bmp_link.py /dev/cu.usbmodemXXXX id                 # W25Q32 JEDEC ID (배선 확인)
-  python3 bmp_link.py /dev/cu.usbmodemXXXX upload in.bmp      # PC -> UART -> MCU -> SPI -> 플래시
+  python3 bmp_link.py /dev/cu.usbmodemXXXX upload in.bmp      # PC -> UART -> MCU -> SPI -> 플래시 (--window 8)
   python3 bmp_link.py /dev/cu.usbmodemXXXX gray out.bmp       # 플래시 -> MCU 흑백 변환 -> UART -> PC
-  python3 bmp_link.py /dev/cu.usbmodemXXXX run in.bmp --label 115200-1
+  python3 bmp_link.py /dev/cu.usbmodemXXXX run in.bmp --label w8 --window 8
                                                               # upload → gray → PC 기준값과 비교, 시간 기록
   python3 bmp_link.py test                                    # 보드 없이 자체 점검
 
@@ -29,8 +29,9 @@ FLASH_BYTES = 4 << 20
 BMP_HDR = 54
 GRAY_HDR = 54 + 256 * 4
 ROW_MAX = 6144                                       # 펌웨어 app.c 의 한 행 버퍼 크기
+WINDOW_MAX = 32                                      # 펌웨어 RX 큐 16 KB 에 262 B 프레임 32 개(8.4 KB)는 넉넉히 들어감
 RESULTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'results')
-CSV_FIELDS = ['time', 'label', 'baud', 'file', 'bytes', 'upload_s', 'gray_s', 'total_s', 'result', 'note']
+CSV_FIELDS = ['time', 'label', 'baud', 'window', 'file', 'bytes', 'upload_s', 'retx', 'gray_s', 'total_s', 'result', 'note']
 
 
 class LinkError(Exception):
@@ -97,7 +98,7 @@ def wait_ack(port, idx, timeout):
 
 
 def send_until_ack(port, f, idx, tries=5, timeout=2.0):
-    # timeout 2 s > 섹터 지우기 최대 400 ms. 책 방식 stop-and-wait 가 ST-LINK VCP(RTS/CTS 없음)의 흐름 제어
+    # 시작 프레임용 stop-and-wait. timeout 2 s > 섹터 지우기 최대 400 ms
     for _ in range(tries):
         port.write(f)
         if wait_ack(port, idx, timeout):
@@ -115,24 +116,62 @@ def ident(port):
     print('JEDEC ID', p[2:].hex(' '), '(W25Q32 OK)' if ok else '(ef 40 16 이어야 함: 배선/전원 확인)')
 
 
-def upload(port, data, addr):
-    """data 를 플래시 addr 에 쓴다. 걸린 시간(초) 반환 (시작 프레임 ~ 마지막 ACK)."""
+def upload(port, data, addr, window=8, timeout=2.0, tries=5):
+    """data 를 플래시 addr 에 쓴다. (걸린 시간(초), 재전송한 프레임 수) 반환. 시간 = 시작 프레임 ~ 마지막 ACK.
+
+    Go-Back-N: ACK 를 기다리지 않고 확인 안 된 프레임을 최대 window 개까지 보낸다. ACK idx 는 누적
+    (idx 까지 다 받음). 가장 오래된 미확인 프레임(base)이 timeout 동안 확인 안 되면 base 부터 다시 보낸다.
+    MCU 는 순서가 어긋난 프레임을 조용히 버리고, 마지막 ACK 는 모든 페이지가 플래시에 들어간 뒤 보낸다.
+    window=1 이면 예전 stop-and-wait 와 같다.
+    """
     if addr % 4096 or addr + len(data) > FLASH_BYTES:
         raise LinkError('addr 는 4 KB 정렬, addr+파일크기 <= 4 MiB')
+    if not 1 <= window <= WINDOW_MAX:
+        raise LinkError(f'window 는 1..{WINDOW_MAX}')
     t = time.perf_counter()
     port.reset_input_buffer()
     # 책 Ch8 시작 프레임: '0''8' 0x20(SPI flash) 0x31(write) idx=0 Addr[4] Size[4]
-    send_until_ack(port, frame(b'08' + bytes([0x20, 0x31, 0x00]) + addr.to_bytes(4, 'big') + len(data).to_bytes(4, 'big')), 0, tries=3)
+    send_until_ack(port, frame(b'08' + bytes([0x20, 0x31, 0x00]) + addr.to_bytes(4, 'big') + len(data).to_bytes(4, 'big')),
+                   0, tries=3, timeout=timeout)
     n = (len(data) + PAGE - 1) // PAGE
-    for k in range(n):
-        idx = (k + 1) & 0xFF                        # 데이터 프레임 번호는 1 부터, 255 다음 0
-        chunk = data[k * PAGE:(k + 1) * PAGE].ljust(PAGE, b'\xff')
-        send_until_ack(port, frame(b'08' + bytes([idx]) + chunk), idx)
-        if k % 256 == 255 or k == n - 1:
-            dt = time.perf_counter() - t
-            print(f'\r{(k + 1) * PAGE >> 10} / {n * PAGE >> 10} KiB  {dt:.0f} s', end='', flush=True)
-    print('\n업로드 완료 (마지막 ACK = 플래시 쓰기 끝)')
-    return time.perf_counter() - t
+
+    def data_frame(k):                               # 데이터 프레임 번호는 1 부터, 255 다음 0
+        return frame(b'08' + bytes([(k + 1) & 0xFF]) + data[k * PAGE:(k + 1) * PAGE].ljust(PAGE, b'\xff'))
+
+    base = nxt = 0                                   # base = 가장 오래된 미확인 프레임, nxt = 다음에 보낼 프레임
+    retx = sent_max = fails = 0
+    deadline = None
+    shown = -1
+    while base < n:
+        while nxt < n and nxt - base < window:
+            port.write(data_frame(nxt))
+            if nxt < sent_max:
+                retx += 1
+            nxt += 1
+            sent_max = max(sent_max, nxt)
+            if deadline is None:
+                deadline = time.perf_counter() + timeout
+        p = read_frame(port, max(0.0, deadline - time.perf_counter()))
+        if p is None:                                # base 시간 초과 → base 부터 다시 (Go-Back-N)
+            fails += 1
+            if fails > tries:
+                raise LinkError(f'frame {(base + 1) & 0xFF}: ACK 없음 ({tries} 번 재전송)')
+            nxt, deadline = base, None
+            continue
+        if p[0] == NACK:
+            raise LinkError(f'MCU NACK (idx {p[1]:#04x})')
+        if p[0] != ACK:
+            continue
+        d = (p[1] - (base + 1)) & 0xFF               # 이 ACK 가 확인하는 base 이후 프레임 수 - 1
+        if d < nxt - base:                           # 보낸 범위 안 = 새 확인. 밖이면 늦게 온 중복 ACK → 무시
+            base += d + 1
+            fails = 0
+            deadline = time.perf_counter() + timeout if base < nxt else None
+        if base >> 8 != shown or base == n:
+            shown = base >> 8
+            print(f'\r{base * PAGE >> 10} / {n * PAGE >> 10} KiB  {time.perf_counter() - t:.0f} s', end='', flush=True)
+    print(f'\n업로드 완료 (마지막 ACK = 플래시 쓰기 끝, window {window}, 재전송 {retx})')
+    return time.perf_counter() - t, retx
 
 
 def gray_recv(port, addr):
@@ -226,6 +265,11 @@ def compare(got, ref):
 def log_csv(path, row):
     os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
     new = not os.path.exists(path)
+    if not new:
+        with open(path, newline='', encoding='utf-8') as f:
+            head = next(csv.reader(f), None)
+        if head != CSV_FIELDS:
+            raise ValueError(f'{path} 의 열이 다름 (예전 형식). 이름을 바꿔 두고 다시 실행')
     with open(path, 'a', newline='', encoding='utf-8') as f:
         w = csv.writer(f)
         if new:
@@ -233,18 +277,18 @@ def log_csv(path, row):
         w.writerow(row)
 
 
-def run(port, path, addr, baud, label, out, csv_path):
+def run(port, path, addr, baud, label, out, csv_path, window=8, timeout=2.0):
     """upload → gray → 비교. 구간 시간을 출력하고 csv 에 한 줄 추가. PASS 면 True."""
     data = open(path, 'rb').read()
     ref = gray_reference(data)                       # 몇 분짜리 업로드 전에 입력부터 확인
     si = bmp_info(data)[4]
     if si > ROW_MAX:
         raise ValueError(f'한 행 {si} B > 펌웨어 한도 {ROW_MAX} B (폭 2048 px)')
-    t_up = t_gray = None
+    t_up = t_gray = retx = None
     ok, note = False, ''
     t0 = time.perf_counter()
     try:
-        t_up = upload(port, data, addr)
+        t_up, retx = upload(port, data, addr, window, timeout)
         t = time.perf_counter()
         got = gray_recv(port, addr)
         t_gray = time.perf_counter() - t
@@ -257,13 +301,13 @@ def run(port, path, addr, baud, label, out, csv_path):
 
     fmt = lambda v: '-' if v is None else f'{v:.2f}'
     rate = lambda n, v: '' if not v else f'  ({n / 1024 / v:.2f} KiB/s)'
-    print(f'--- {label} @ {baud} baud, {os.path.basename(path)} {len(data)} B ---')
-    print(f'upload : {fmt(t_up)} s{rate(len(data), t_up)}')
+    print(f'--- {label} @ {baud} baud, window {window}, {os.path.basename(path)} {len(data)} B ---')
+    print(f'upload : {fmt(t_up)} s{rate(len(data), t_up)}' + ('' if retx is None else f'  재전송 {retx}'))
     print(f'gray   : {fmt(t_gray)} s{rate(len(ref), t_gray)}')
     print(f'total  : {total:.2f} s')
     print(f'result : {result}' + (f'  {note}' if note else f'  ({out} == PC 기준값, {len(ref)} B)'))
-    log_csv(csv_path, [datetime.datetime.now().isoformat(timespec='seconds'), label, baud, os.path.basename(path),
-                       len(data), fmt(t_up), fmt(t_gray), f'{total:.2f}', result, note])
+    log_csv(csv_path, [datetime.datetime.now().isoformat(timespec='seconds'), label, baud, window, os.path.basename(path),
+                       len(data), fmt(t_up), '-' if retx is None else retx, fmt(t_gray), f'{total:.2f}', result, note])
     print(f'기록: {csv_path}')
     return ok
 
@@ -314,8 +358,8 @@ def selftest():
         assert open(out, 'rb').read()[GRAY_HDR:] != gray_reference(make_bmp(41, 7, px))[GRAY_HDR:]   # 마지막은 corrupt 결과
         rows = list(csv.reader(open(log, encoding='utf-8')))
         assert rows[0] == CSV_FIELDS and [r[1] for r in rows[1:]] == ['ok', 'bad', 'nack']
-        assert [r[8] for r in rows[1:]] == ['PASS', 'FAIL', 'FAIL'] and rows[3][9].startswith('MCU NACK')
-        assert rows[1][6] != '-' and rows[3][6] == '-'
+        assert [r[10] for r in rows[1:]] == ['PASS', 'FAIL', 'FAIL'] and rows[3][11].startswith('MCU NACK')
+        assert rows[1][8] != '-' and rows[3][8] == '-' and rows[1][3] == '8' and rows[1][7] == '0'
     print('self-test OK')
 
 
@@ -357,7 +401,10 @@ class FakeMcu:
             self.addr, self.left, self.dl = int.from_bytes(p[5:9], 'big'), int.from_bytes(p[9:13], 'big'), 0
             self.rx += frame(bytes([ACK, 0]))
         elif p[:2] == b'08':                                         # 데이터: idx data[256]
-            assert p[2] == (self.dl + 1) & 0xFF
+            if p[2] != (self.dl + 1) & 0xFF:                         # Go-Back-N: 순서 어긋남 → 조용히 버림
+                if p[2] == self.dl:
+                    self.rx += frame(bytes([ACK, p[2]]))
+                return
             self.flash[self.addr:self.addr + PAGE] = p[3:]
             self.addr, self.left, self.dl = self.addr + PAGE, self.left - min(self.left, PAGE), p[2]
             self.rx += frame(bytes([ACK, p[2]]))
@@ -384,6 +431,7 @@ def main():
     ap.add_argument('file', nargs='?')
     ap.add_argument('--addr', type=lambda s: int(s, 0), default=0)
     ap.add_argument('--baud', type=int, default=115200)
+    ap.add_argument('--window', type=int, default=8, help=f'upload/run: ACK 없이 보낼 최대 프레임 수 (1..{WINDOW_MAX}, 1 = stop-and-wait)')
     ap.add_argument('--label', help='run: csv 에 남길 이름 (기본: 파일 이름)')
     ap.add_argument('--out', help='run: 받은 흑백 BMP 경로 (기본: pc/results/<이름>_gray.bmp)')
     ap.add_argument('--csv', default=os.path.join(RESULTS, 'timings.csv'), help='run: 기록 파일')
@@ -398,14 +446,14 @@ def main():
             if a.cmd == 'id':
                 ident(port)
             elif a.cmd == 'upload':
-                upload(port, open(a.file, 'rb').read(), a.addr)
+                upload(port, open(a.file, 'rb').read(), a.addr, a.window)
             elif a.cmd == 'gray':
                 gray(port, a.file, a.addr)
             else:
                 stem = os.path.splitext(os.path.basename(a.file))[0]
                 out = a.out or os.path.join(RESULTS, stem + '_gray.bmp')
                 os.makedirs(os.path.dirname(out) or '.', exist_ok=True)
-                if not run(port, a.file, a.addr, a.baud, a.label or stem, out, a.csv):
+                if not run(port, a.file, a.addr, a.baud, a.label or stem, out, a.csv, a.window):
                     sys.exit(1)
     except (LinkError, ValueError) as e:
         sys.exit(str(e))
