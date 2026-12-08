@@ -10,7 +10,7 @@ static const FlashChip chips[] = {
   { {0xEF, 0x40, 0x16}, 0x400000u, 256u, 0x10000u, 0xD8u, 400u, 3000u, 100u, 150000u, 2000000u, 5000u },
 };
 
-enum { S_IDLE, S_RD, S_WREN_BE, S_BE, S_WREN_PP, S_PP, S_WAIT, S_RDSR };
+enum { S_IDLE, S_RD, S_WREN_BE, S_WEL_BE, S_BE, S_WREN_PP, S_WEL_PP, S_PP, S_WAIT, S_RDSR };
 
 static SPI_HandleTypeDef *hs;
 static TIM_HandleTypeDef *ht;
@@ -67,11 +67,18 @@ static void Tx(uint8_t next, uint8_t *p, uint16_t n)
   if (r != HAL_OK) Fail();
 }
 
-/* WREN 뒤에 CS 를 한 번 올려야 WEL 이 선다 → 다음 명령은 TxCplt 에서 따로 보낸다 */
+/* WREN 뒤에 CS 를 한 번 올려야 WEL 이 선다 → TxCplt 에서 RDSR 로 WEL==1, WIP==0 확인 후 본 명령 송신 */
 static void Wren(uint8_t next)
 {
   cmd[0] = 0x06;
   Tx(next, cmd, 1);
+}
+
+static void ReadSr(uint8_t next)
+{
+  st = next;
+  Cs(GPIO_PIN_RESET);
+  if (HAL_SPI_TransmitReceive_IT(hs, rdsr, sr, 2) != HAL_OK) Fail();
 }
 
 static void Arm(uint16_t ticks)
@@ -187,9 +194,7 @@ void Flash_TimElapsed(TIM_HandleTypeDef *htim)
 {
   if (htim != ht || st != S_WAIT) return;
   HAL_TIM_Base_Stop_IT(ht);
-  st = S_RDSR;
-  Cs(GPIO_PIN_RESET);
-  if (HAL_SPI_TransmitReceive_IT(hs, rdsr, sr, 2) != HAL_OK) Fail();
+  ReadSr(S_RDSR);
 }
 
 void Flash_SpiTxCplt(SPI_HandleTypeDef *hspi)
@@ -197,9 +202,9 @@ void Flash_SpiTxCplt(SPI_HandleTypeDef *hspi)
   if (hspi != hs) return;
   Cs(GPIO_PIN_SET);   /* HAL 이 BSY 해제까지 확인한 뒤 부르므로 마지막 비트까지 나간 상태 */
   switch (st) {
-  case S_WREN_BE: cmd[0] = chip->eraseCmd; Put3(cmd + 1, pgAddr); Tx(S_BE, cmd, 4); break;
+  case S_WREN_BE: ReadSr(S_WEL_BE); break;
   case S_BE:      WaitWip(S_WREN_PP, chip->eraseTypUs, chip->erasePollUs, chip->eraseMaxUs); break;
-  case S_WREN_PP: pg[0] = 0x02; Put3(pg + 1, pgAddr); Tx(S_PP, pg, FLASH_HDR + FLASH_PAGE); break;
+  case S_WREN_PP: ReadSr(S_WEL_PP); break;
   case S_PP:      WaitWip(S_IDLE, chip->pageTypUs, chip->pagePollUs, chip->pageMaxUs); break;
   default:        Fail(); break;
   }
@@ -209,11 +214,18 @@ void Flash_SpiTxRxCplt(SPI_HandleTypeDef *hspi)
 {
   if (hspi != hs) return;
   Cs(GPIO_PIN_SET);
-  if (st != S_RDSR) {                                   /* S_RD: 읽기 끝 */
+  if (st == S_RD) {                                     /* 읽기 끝 */
     if (idBuf) { chip = Match(idBuf + 1); idBuf = NULL; }   /* ID 를 읽었으면 칩을 다시 정함 (배선이 나중에 붙어도) */
     Done();
     return;
   }
+  if (st == S_WEL_BE || st == S_WEL_PP) {               /* WREN 직후 WEL==1, WIP==0 확인 (쓰기 보호·배선 이상 조기 감지) */
+    if ((sr[1] & 0x03u) != 0x02u) { Fail(); return; }
+    if (st == S_WEL_BE) { cmd[0] = chip->eraseCmd; Put3(cmd + 1, pgAddr); Tx(S_BE, cmd, 4); }
+    else { pg[0] = 0x02; Put3(pg + 1, pgAddr); Tx(S_PP, pg, FLASH_HDR + FLASH_PAGE); }
+    return;
+  }
+  if (st != S_RDSR) { Fail(); return; }
   if (sr[1] & 0x01u) {                                  /* WIP = 아직 쓰는/지우는 중 */
     if (++polls > maxPolls) { Fail(); return; }         /* 데이터시트 max 를 넘김 */
     st = S_WAIT;

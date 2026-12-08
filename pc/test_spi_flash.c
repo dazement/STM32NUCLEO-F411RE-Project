@@ -89,6 +89,16 @@ static int Wip(uint32_t typTicks, uint32_t everyTicks, int wipPolls, int fail)
 
 static uint8_t page[FLASH_HDR + FLASH_PAGE];
 
+#define SR_WEL 0x02u   /* WREN 직후 정상 상태 레지스터: WEL = 1, WIP = 0 */
+
+/* WREN(06) 을 보내고, 이어서 RDSR(05) 로 WEL/WIP 를 읽는다. sr = 칩이 돌려주는 상태 레지스터 */
+static void Wren(uint8_t sr)
+{
+  Expect(TX, 1, (const uint8_t[]){0x06}, 1); Finish(NULL, 0);
+  assert(Flash_Busy() && cs == 0 && !timOn);
+  Expect(TXRX, 2, (const uint8_t[]){0x05}, 1); Finish(&sr, 1);
+}
+
 static void WritePage(uint32_t addr, int block, int eraseWip, int pageWip)
 {
   uint8_t a[3] = {(uint8_t)(addr >> 16), (uint8_t)(addr >> 8), (uint8_t)addr};
@@ -96,15 +106,32 @@ static void WritePage(uint32_t addr, int block, int eraseWip, int pageWip)
   notified = 0;
   assert(Flash_WritePage(addr, page) == HAL_OK && Flash_Busy());
   assert(Flash_Read(0, page, 1) == HAL_BUSY);
-  Expect(TX, 1, (const uint8_t[]){0x06}, 1); Finish(NULL, 0);
+  Wren(SR_WEL);
   if (block) {
     Expect(TX, 4, (const uint8_t[]){0xD8, a[0], a[1], a[2]}, 4); Finish(NULL, 0);
     assert(Wip(15000, 500, eraseWip, 0) == eraseWip + 1);      /* 150 ms, 5 ms 간격 (10 µs 틱) */
-    Expect(TX, 1, (const uint8_t[]){0x06}, 1); Finish(NULL, 0);
+    Wren(SR_WEL);
   }
   Expect(TX, FLASH_HDR + FLASH_PAGE, (const uint8_t[]){0x02, a[0], a[1], a[2]}, 4); Finish(NULL, 0);
   assert(Wip(40, 10, pageWip, 0) == pageWip + 1);              /* 0.4 ms, 100 µs 간격 */
   assert(!Flash_Busy() && !Flash_Error() && cs == 1 && notified == 1);
+}
+
+/* WREN 뒤 상태 레지스터가 WEL = 1, WIP = 0 이 아니면 지우기(D8)/페이지 쓰기(02)를 보내지 않고 바로 실패.
+ * 0x00 = WEL 이 안 섬(쓰기 보호, WP#, MOSI 끊김), 0xFF = MISO 가 1 로 떠 있음(배선 빠짐), 0x03/0x01 = 아직 바쁨.
+ * afterErase: 블록 지우기는 성공하고 그 뒤 페이지 쓰기 앞 WREN 확인에서 실패 */
+static void WelFail(uint32_t addr, int afterErase, uint8_t sr)
+{
+  notified = 0;
+  assert(Flash_WritePage(addr, page) == HAL_OK && Flash_Busy());
+  if (afterErase) {
+    Wren(SR_WEL);
+    Expect(TX, 4, (const uint8_t[]){0xD8}, 1); Finish(NULL, 0);
+    assert(Wip(15000, 500, 0, 0) == 1);
+    assert(notified == 0);
+  }
+  Wren(sr);
+  assert(Flash_Error() && !Flash_Busy() && kind == NONE && cs == 1 && !timOn && notified == 1);
 }
 
 int main(void)
@@ -133,13 +160,26 @@ int main(void)
 
   /* 데이터시트 max 를 넘기면 실패: 페이지 3 ms = 첫 확인 0.4 ms + 26 × 0.1 ms, 블록 2 s = 150 ms + 370 × 5 ms (이전 PP_POLLS / BE_POLLS 와 같음) */
   assert(Flash_WritePage(0x010200u, page) == HAL_OK);
-  Finish(NULL, 0); Finish(NULL, 0);
+  Wren(SR_WEL); Finish(NULL, 0);
   n = Wip(40, 10, 1000, 1);
   assert(n == 1 + 26 && Flash_Error());
   assert(Flash_WritePage(0x020000u, page) == HAL_OK && !Flash_Error());
-  Finish(NULL, 0); Finish(NULL, 0);
+  Wren(SR_WEL); Finish(NULL, 0);
   n = Wip(15000, 500, 1000, 1);
   assert(n == 1 + 370 && Flash_Error());
+
+  /* WREN 확인 실패: 블록 첫 페이지(지우기 앞), 블록 중간(페이지 쓰기 앞), 지우기 뒤 페이지 쓰기 앞. 실패 뒤 다음 쓰기는 정상 */
+  {
+    static const uint8_t bad[] = {0x00, 0xFF, 0x03, 0x01};
+    unsigned i;
+    for (i = 0; i < sizeof bad; i++) {
+      WelFail(0x030000u, 0, bad[i]);
+      WelFail(0x030100u, 0, bad[i]);
+      WelFail(0x040000u, 1, bad[i]);
+    }
+  }
+  WritePage(0x030000u, 1, 0, 0);
+  WritePage(0x030100u, 0, 0, 0);
 
   /* SPI 클럭: 2/4/8 만, idle 일 때만 */
   assert(Flash_SetClockDiv(4) == HAL_OK && hspi.Init.BaudRatePrescaler == SPI_BAUDRATEPRESCALER_4);

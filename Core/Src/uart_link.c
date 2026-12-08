@@ -13,6 +13,7 @@ static UART_HandleTypeDef *hu;
 static void (*notify)(void);
 static uint32_t bootBaud, bootOver, newBaud, newOver, lastAct;
 static uint8_t switchPending;
+static volatile uint8_t rxStopped;         /* 오류/전환 뒤 RX DMA 재시작이 실패했을 때 Link_Poll 에서 재시도 */
 
 /* 책의 UART 원형 큐: RX 이벤트 ISR 이 넣고(head) main 이 뺀다(tail) */
 typedef struct {
@@ -41,6 +42,17 @@ static void     QueueDrop(uint16_t n)   { rxQ.tail = (uint16_t)((rxQ.tail + n) &
 
 static void Notify(void) { if (notify) notify(); }
 
+/* RX DMA 가 멈춰 있으면(RxState READY) 다시 시작. 실패하면 rxStopped 로 남겨 Link_Poll 이 재시도.
+ * 이미 돌고 있으면(재시도 직전에 ISR 의 Link_Error 가 먼저 다시 시작) 건드리지 않는다:
+ * 돌고 있는 DMA 에 rxOld = 0 을 하면 다음 RX 이벤트가 버퍼 앞부분을 큐에 또 넣고, HAL_BUSY 로 rxStopped 가 매번 다시 서서 계속 반복된다 */
+static void RxRestart(void)
+{
+  rxStopped = 0;
+  if (hu->RxState != HAL_UART_STATE_READY) return;
+  rxOld = 0;
+  if (HAL_UARTEx_ReceiveToIdle_DMA(hu, rxDma, RXDMA_SIZE) != HAL_OK) rxStopped = 1;
+}
+
 HAL_StatusTypeDef Link_Start(UART_HandleTypeDef *huart, void (*rxtx)(void))
 {
   hu = huart;
@@ -54,9 +66,11 @@ HAL_StatusTypeDef Link_Start(UART_HandleTypeDef *huart, void (*rxtx)(void))
 uint8_t Link_BaudOk(uint32_t baud, uint8_t over8)
 {
   uint32_t pclk = HAL_RCC_GetPCLK1Freq(), d, actual, err;
+  uint32_t maxD = over8 ? 32767u : 65535u;   /* BRR DIV_Mantissa 12 비트(최대 4095): OVER8 = 4095*8+7, OVER16 = 4095*16+15 */
 
   if (over8 > 1u || baud < 1200u || baud > pclk / (over8 ? 8u : 16u)) return 0;   /* USARTDIV >= 1 */
   d = (pclk + baud / 2u) / baud;              /* BRR 을 분수 포함 정수로 본 값: actual = pclk / d (oversampling 8/16 공통) */
+  if (d > maxD) return 0;
   actual = pclk / d;
   err = actual > baud ? actual - baud : baud - actual;
   return (uint64_t)err * 1000u <= (uint64_t)baud * 20u;
@@ -80,9 +94,8 @@ static void ApplyBaud(uint32_t baud, uint32_t over)
     hu->Init.OverSampling = bootOver;
     HAL_UART_Init(hu);
   }
-  rxOld = 0;
   rxQ.tail = rxQ.head;                       /* 전환 중 들어온 깨진 바이트는 버림 */
-  HAL_UARTEx_ReceiveToIdle_DMA(hu, rxDma, RXDMA_SIZE);
+  RxRestart();                               /* Abort + Init 뒤라 RxState READY */
   lastAct = HAL_GetTick();
 }
 
@@ -104,6 +117,7 @@ void Link_Poll(void)
 {
   uint8_t txIdle;
 
+  if (rxStopped) RxRestart();
   TxPump();
   txIdle = !txBusy && !txFull[0] && !txFull[1];
   if (!txIdle) return;
@@ -167,7 +181,7 @@ uint8_t Link_RxParse(void)
   if (n >= 3u) {
     for (i = 0; i < LINK_PEEK && i < n; i++) h[i] = QueuePeek(i);
     len = (h[1] == '0') ? App_FrameLen(h, i) : 0u;
-    if (len == 0u) { QueueDrop(1); return 1; }    /* STX 로 보인 잡음: 다시 맞춤 */
+    if (len == 0u) { QueueDrop(1); waiting = 0; return 1; }    /* STX 로 보인 잡음: 타이머도 함께 초기화 */
   }
   if (len == 0u || n < len) {                     /* 아직 도착 중 (LINK_LEN_MORE 도 여기로) */
     if (!waiting) { waiting = 1; t0 = HAL_GetTick(); }
@@ -218,10 +232,7 @@ void Link_Error(UART_HandleTypeDef *huart)
 {
   if (huart != hu) return;
   /* DMA 수신 중엔 모든 UART 오류(ORE/FE/NE)가 수신을 멈춘다 → 다시 시작. 잃은 바이트는 PC 재전송으로 복구 */
-  if (huart->RxState == HAL_UART_STATE_READY) {
-    rxOld = 0;
-    HAL_UARTEx_ReceiveToIdle_DMA(hu, rxDma, RXDMA_SIZE);
-  }
+  RxRestart();                               /* RxState READY(수신이 멈춤)일 때만 */
   if (huart->gState == HAL_UART_STATE_READY) txBusy = 0;   /* TX DMA 오류: 그 프레임은 버림 */
   Notify();
 }

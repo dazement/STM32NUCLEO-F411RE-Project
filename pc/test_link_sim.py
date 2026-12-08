@@ -6,6 +6,8 @@
 upload → gray 를 돌린다. baud 전환('0''7')도: PC 와 MCU 의 baud 가 다르면 바이트가 깨진다.
 64 KB 블록 지우기 경계, 지우는 동안 프레임 대기, SPI 클럭 변경('0''6')과 배선 한계(빠른 클럭에서 읽기 깨짐),
 흑백 읽기 중 누적하는 Flash CRC(일치 / 플래시 1 B 변조 → 불일치), 칩 표에 없는 JEDEC ID(NACK)도 본다.
+회귀(12): 취소된 쓰기가 막 끝날 때 온 새 명령, 잡음 STX 뒤 프레임 대기 타이머, TX 버퍼가 다 찼을 때의 오류 NACK,
+RX DMA 재시작 실패 복구, 4 MiB 전체 흑백/CRC, 시작 프레임 f[3], over8 baud 하한.
 확인: 업로드가 끝나면 플래시 내용 == 파일, 흑백 결과 == gray_reference.
 
   python3 pc/test_link_sim.py            # cc(clang/gcc) 필요, 약 2분
@@ -53,6 +55,11 @@ class Mcu:
         self.c.sim_baud.restype = ctypes.c_uint32
         self.c.sim_spi_div.restype = ctypes.c_uint32
         self.c.sim_crc_word.restype = ctypes.c_uint32
+        self.c.sim_load.argtypes = [ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint32]
+        self.c.sim_read_err_at.argtypes = [ctypes.c_uint32]
+        self.c.sim_rx_fail.argtypes = [ctypes.c_uint32]
+        self.c.Link_BaudOk.argtypes = [ctypes.c_uint32, ctypes.c_uint8]
+        self.c.Link_BaudOk.restype = ctypes.c_uint8
         assert self.c.sim_init(page_us, erase_us, min_div) == 0
         self.out = ctypes.create_string_buffer(512)
         self.did = ctypes.c_int()
@@ -72,6 +79,14 @@ class Mcu:
                 frames.append((self.out.raw[:n], self.baud()))
             if not self.did.value:
                 break
+        return frames
+
+    def spin(self, s):
+        """s 초 동안 main 루프를 계속 돌림 (실제 보드처럼 1 ms 마다 깸). 보낸 프레임 목록 반환"""
+        frames, end = [], time.monotonic() + s
+        while time.monotonic() < end:
+            frames += self.run()
+            time.sleep(0.001)
         return frames
 
     def spi_div(self):
@@ -184,6 +199,19 @@ class LossySerial:
         self.burst_left = {'tx': 0, 'rx': 0}
 
 
+def payloads(frames):
+    """Mcu.run() 의 (프레임, baud) 목록 → payload 목록 (STX/ETX/CHK 확인)"""
+    out = []
+    for f, _ in frames:
+        assert f[0] == L.STX and f[-2] == L.ETX and f[-1] == sum(f[1:-2]) & 0xFF, f
+        out.append(f[1:-2])
+    return out
+
+
+def start_frame(addr, size, kind=0x20):
+    return L.frame(b'08' + bytes([kind, 0x31, 0x00]) + addr.to_bytes(4, 'big') + size.to_bytes(4, 'big'))
+
+
 def check_upload(lib, d, name, data, addr, window, **faults):
     """손실을 넣은 채 업로드 → 플래시 확인. 반환: (재전송 수, 채널 통계)"""
     mcu = Mcu(lib, d)
@@ -198,6 +226,7 @@ def check_upload(lib, d, name, data, addr, window, **faults):
     got = mcu.flash(addr, len(data))
     assert got == data, f'{name}: 플래시 내용 다름 (첫 차이 {next(i for i in range(len(data)) if got[i] != data[i])})'
     assert mcu.stat(2) == 0, f'{name}: 잘못된 주소로 쓰기'
+    assert mcu.stat(5) == 0, f'{name}: 페이지 쓰기 결과를 보기 전에 다른 플래시 작업 시작'
     pages = (len(data) + 255) // 256
     assert mcu.stat(0) == pages, f'{name}: 페이지 쓰기 {mcu.stat(0)} 번 != {pages} (중복 쓰기?)'
     return mcu, port, dt, retx
@@ -418,7 +447,7 @@ def main():
             port.write(L.frame(b'06\x02'))
             assert L.wait_ack(port, ord('6'), 3.0)
             waited = time.monotonic() - t
-            assert waited > 0.08 and mcu.spi_div() == 2 and mcu.stat(3) == 0, (waited, mcu.stat(3))
+            assert waited > 0.08 and mcu.spi_div() == 2 and mcu.stat(3) == 0 and mcu.stat(5) == 0, (waited, mcu.stat(3), mcu.stat(5))
             L.disconnect(port)                        # 부팅 상태로: SPI 6.25, 115200
             assert mcu.spi_div() == 8 and mcu.baud() == 115200
         results.append(('spi 25/12.5, change waits erase', 8, 0, {}, waited))
@@ -505,6 +534,133 @@ def main():
             g, crc, n = L.gray_recv(port, 0x10000, len(bmp))
         assert retx == 0 and g == L.gray_reference(bmp) and (crc, n) == L.flash_crc(bmp)
         results.append(('unknown chip -> NACK', 8, 0, {}, 0))
+
+        # 12) 회귀
+        ID, ACK, NACK = b'00' + L.JEDEC, L.ACK, L.NACK
+        # a) 업로드 중 새 명령이 취소된 페이지 쓰기가 막 끝난 순간 도착: main 루프에서 Link_RxParse 가 App_Poll(DlStep) 보다 먼저라
+        #    Flash_Busy() == 0 이어도 pageWriting 은 아직 1. 명령은 DlStep 이 쓰기 결과를 본 뒤에 플래시를 써야 함 (sim stat 5 = 그 전에 시작한 작업)
+        req9 = b'09' + (0x50000).to_bytes(4, 'big') + bytes(4)
+        for cmd, want in ((b'00', ID), (b'06\x08', bytes([ACK, ord('6')])), (req9, bytes([NACK, ord('9')]))):   # 0x50000 은 BMP 가 아님 → NACK
+            mcu = Mcu(lib, d, erase_us=10_000_000)   # 지우기가 저절로 끝나지 않게
+            mcu.rx(start_frame(0x50000, 600))
+            assert payloads(mcu.run()) == [bytes([ACK, 0])]
+            mcu.rx(L.frame(b'08\x01' + bytes(256)))  # 블록 첫 페이지 → 지우기 + 쓰기 시작
+            assert payloads(mcu.run()) == [bytes([ACK, 1])] and mcu.busy()
+            mcu.rx(L.frame(cmd))                     # 새 명령이 RX 큐에 들어오고
+            mcu.c.sim_flash_done()                   # 그 사이 쓰기가 끝남 (아직 App_Poll 전)
+            got = payloads(mcu.spin(0.02))
+            assert got == [want] and mcu.stat(5) == 0, (cmd, got, mcu.stat(5))
+        results.append(('cmd as cancelled write ends', 0, 0, {}, 0))
+
+        # b) 잡음 STX 가 프레임 대기 타이머(t0)를 켠 뒤 잡음으로 밝혀져 버려지면 타이머도 초기화해야 함.
+        #    잡음 STX(0 ms) → 잡음 바이트 + 올바른 프레임 앞 3 B(120 ms) → 나머지(270 ms): 프레임은 150 ms 에 다 왔으니 (200 ms 이내) 받아야 함
+        mcu = Mcu(lib, d)
+        f00 = L.frame(b'00')
+        mcu.rx(b'\x02')
+        assert mcu.spin(0.12) == []
+        mcu.rx(b'\x55' + f00[:3])
+        assert mcu.spin(0.15) == []
+        mcu.rx(f00[3:])
+        assert payloads(mcu.spin(0.02)) == [ID]
+        results.append(('noise STX resets t0', 0, 0, {}, 0))
+
+        # c) 플래시 오류 NACK 를 낼 때 TX 버퍼 두 개가 다 참 (회선이 느림): 버리지 않고 버퍼가 비면 보낸 뒤 다음 명령을 처리
+        #    DlStep: 쓰기가 오류로 끝남(1) / Flash_WritePage 가 바로 HAL_ERROR(2). 시작 ACK 0 (전송 중) + ACK 1 (대기) 로 다 참
+        for mode in (1, 2):
+            mcu = Mcu(lib, d)
+            mcu.c.sim_tx_hold(1)
+            mcu.c.sim_write_err(mode)
+            mcu.rx(start_frame(0x50000, 600) + L.frame(b'08\x01' + bytes(256)))
+            assert mcu.run() == []
+            mcu.c.sim_flash_done()
+            mcu.rx(L.frame(b'00'))                   # NACK 보다 먼저 처리되면 안 됨
+            assert mcu.spin(0.02) == []
+            mcu.c.sim_tx_hold(0)
+            got = payloads(mcu.spin(0.02))
+            assert got == [bytes([ACK, 0]), bytes([ACK, 1]), bytes([NACK, 1]), ID], (mode, got)
+        #    RbFail: 흑백 읽기 중 두 번째 읽기(첫 행)가 오류. ACK '9' (전송 중) + 흑백 프레임 0 (대기) 로 다 참
+        mcu = Mcu(lib, d)
+        f = L.make_bmp(30, 9, bytes(rng.getrandbits(8) for _ in range(30 * 9 * 3)))
+        mcu.c.sim_load(0x60000, f, len(f))
+        mcu.c.sim_tx_hold(1)
+        mcu.c.sim_read_err_at(2)                     # 1 = 헤더(Ch9Func), 2 = 첫 행 → RbFail
+        mcu.rx(L.frame(b'09' + (0x60000).to_bytes(4, 'big') + len(f).to_bytes(4, 'big')))
+        assert mcu.spin(0.02) == []
+        mcu.rx(L.frame(b'00'))
+        mcu.c.sim_tx_hold(0)
+        got = payloads(mcu.spin(0.02))
+        assert len(got) == 4 and got[0] == bytes([ACK, ord('9')]) and got[1][:4] == b'09\x00\x00' and got[2:] == [bytes([NACK, ord('9')]), ID], got
+        results.append(('error NACK with TX full', 0, 0, {}, 0))
+
+        # d) RX DMA 재시작 실패: 오류 콜백의 재시작이 실패하면 Link_Poll 이 다시 시도 (여기선 첫 재시도도 실패, 두 번째에 복구).
+        #    멈춘 동안 온 프레임은 사라짐 (PC 재전송으로 복구)
+        mcu = Mcu(lib, d)
+        mcu.c.sim_rx_fail(2)
+        mcu.c.sim_uart_error()
+        for _ in range(2):
+            mcu.rx(L.frame(b'00'))
+            assert mcu.run() == []
+        mcu.rx(L.frame(b'00'))
+        assert payloads(mcu.spin(0.02)) == [ID]
+        #    재시작이 실패해 rxStopped 가 선 뒤 다음 오류 콜백(예: TX DMA 오류)이 다시 시작에 성공: Link_Poll 은 돌고 있는 DMA 를
+        #    다시 시작하려 들면 안 됨 (rxOld = 0 → 같은 바이트가 큐에 또 들어가 응답이 두 번)
+        mcu.c.sim_rx_fail(1)
+        mcu.c.sim_uart_error()
+        mcu.c.sim_uart_error()
+        for _ in range(3):
+            mcu.rx(L.frame(b'00'))
+            assert payloads(mcu.spin(0.02)) == [ID]
+        #    baud 전환 뒤 재시작 실패: Link_Poll 이 다시 시작해 새 baud 로 응답
+        port = LossySerial(mcu, random.Random(14))
+        mcu.c.sim_rx_fail(1)
+        with contextlib.redirect_stdout(io.StringIO()):
+            L.set_baud(port, 921600)
+            assert mcu.baud() == 921600 and L.ping(port)
+        results.append(('RX DMA restart retry', 0, 0, {}, 0))
+
+        # e) '0''9' 칩 전체: Addr 0, Len 4 MiB 를 받아 CRC 가 칩 끝까지. Len 이 1 B 넘거나, Len4 가 칩 끝을 넘으면 NACK
+        mcu = Mcu(lib, d)
+        mcu.c.sim_fast_read(1)                       # 16384 번 aux 읽기를 빨리
+        port = LossySerial(mcu, random.Random(15))
+        full = L.make_bmp(4, 2, bytes(range(24)), tail=rng.randbytes(L.FLASH_BYTES - L.BMP_HDR - 24))
+        assert len(full) == L.FLASH_BYTES
+        mcu.c.sim_load(0, full, len(full))
+        with contextlib.redirect_stdout(io.StringIO()):
+            g, crc, n = L.gray_recv(port, 0, len(full))
+        assert g == L.gray_reference(full) and (crc, n) == L.flash_crc(full) and n == L.FLASH_BYTES
+        for addr, n in ((0, L.FLASH_BYTES + 1), (1, L.FLASH_BYTES - 1), (L.FLASH_BYTES - B, B + 1)):
+            port.reset_input_buffer()
+            port.write(L.frame(b'09' + addr.to_bytes(4, 'big') + n.to_bytes(4, 'big')))
+            assert L.read_frame(port, 1.0) == bytes([NACK, ord('9')]), (addr, n)
+        #    시작 프레임 f[3] 이 0x20(SPI 플래시)이 아니면 NACK, 업로드 안 함
+        mcu = Mcu(lib, d)
+        port = LossySerial(mcu, random.Random(16))
+        for kind in (0x00, 0x21, 0xFF):
+            port.reset_input_buffer()
+            port.write(start_frame(0x10000, 600, kind))
+            assert L.read_frame(port, 1.0) == bytes([NACK, 0]), kind
+        assert mcu.stat(0) == 0
+        with contextlib.redirect_stdout(io.StringIO()):
+            _, retx = L.upload(port, big[:600], 0x10000, 8, timeout=TIMEOUT)
+            try:
+                L.upload(port, b'', 0x10000, 8, timeout=TIMEOUT)
+                assert False
+            except L.LinkError as e:
+                assert '빈 파일' in str(e)
+        assert retx == 0 and mcu.flash(0x10000, 600) == big[:600] and mcu.stat(0) == 3
+        results.append(('Ch9 4 MiB, Ch8 bad f[3]', 0, 0, {}, 0))
+
+        # f) Link_BaudOk: BRR DIV_Mantissa 는 12 비트 → over8 은 PCLK1 / baud <= 32767 (50 MHz 에서 1526 baud 이상). over16 은 1200 도 됨
+        ok = mcu.c.Link_BaudOk
+        assert [ok(b, o8) for b, o8 in ((1200, 1), (1525, 1), (1526, 1), (1200, 0), (921600, 0), (2000000, 1))] == [0, 0, 1, 1, 1, 1]
+        with contextlib.redirect_stdout(io.StringIO()):
+            try:
+                L.set_baud(port, 1200, over8=True)
+                assert False
+            except L.LinkError:
+                pass
+            assert mcu.baud() == 115200 and L.ping(port)
+        results.append(('baud over8 1200 -> NACK', 0, 0, {}, 0))
 
     print(f'{"case":24} {"win":>3} {"retx":>5} {"sec":>5}  faults')
     for name, win, retx, s, dt in results:

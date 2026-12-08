@@ -9,7 +9,9 @@
  * - 플래시: spi_flash.h API 대역 (spi_flash.c 자체는 test_spi_flash.c 가 확인). W25Q32 표 값, 4 MiB 메모리. NOR 처럼 쓰기는 AND(지우기 없이 쓰면 틀린 값), 64 KB 블록 첫 페이지면 그 블록을 지움
  *   (spi_flash.c 와 같은 규칙). 바쁜 시간은 실제 시계 기준 (페이지 쓰기 / 블록 지우기 / 읽기는 SPI 클럭에 비례)
  * - SPI 클럭: Flash_SetClockDiv(2/4/8). min_div 보다 빠르면(브레드보드 한계 흉내) 읽은 값이 깨진다
- * - CRC 장치: 비트 단위로 직접 계산 (PC 의 bmp_link.stm32_crc 와 따로 구현해 서로 확인) */
+ * - CRC 장치: 비트 단위로 직접 계산 (PC 의 bmp_link.stm32_crc 와 따로 구현해 서로 확인)
+ * - 고장 주입(테스트용): TX DMA 멈춤(두 TX 버퍼가 다 참), 플래시 쓰기/읽기 오류, RX DMA 재시작 실패, UART 오류 콜백,
+ *   플래시 작업을 지금 끝내기. RxState 는 HAL 처럼: 수신 중 BUSY_RX, Abort/Init/오류/시작 실패 뒤 READY */
 #include <string.h>
 #include <time.h>
 #include "stm32f4xx_hal.h"
@@ -43,7 +45,8 @@ static uint8_t *rxBuf;
 static uint16_t rxSize, rxPos;
 static const uint8_t *txPtr;
 static uint16_t txN;
-static uint8_t txPending;
+static uint8_t txPending, txHold;
+static uint32_t rxFail;               /* 남은 HAL_UARTEx_ReceiveToIdle_DMA 실패 횟수 (DMA 시작 실패 흉내) */
 
 /* spi_flash.c chips[] 의 W25Q32 와 같은 값 (실제 대기 시간은 sim_init 이 정함) */
 static const FlashChip w25q32 = { {0xEF, 0x40, 0x16}, 0x400000u, 256u, 0x10000u, 0xD8u, 400u, 3000u, 100u, 150000u, 2000000u, 5000u };
@@ -55,6 +58,14 @@ static uint64_t busyUntil;
 static uint32_t pageUs = 400, eraseUs = 150000;   /* W25Q32 typical: 페이지 쓰기 0.4 ms, 64 KB 블록 지우기 150 ms */
 static uint8_t flashErr, spiDiv = 8, minDiv = 2;
 static uint32_t writes, erases, badWrites, clockWhileBusy, rdFlip;
+/* 페이지 쓰기 결과(Flash_Error)를 보기 전에 다른 플래시 작업을 시작한 횟수. app.c 는 DlStep 이 결과를 본 뒤(pageWriting = 0)에만
+ * 다음 작업을 시작해야 함 → 0 이어야 정상 */
+static uint8_t writeUnchecked;
+static uint32_t opBeforeCheck;
+static uint8_t writeErr, fastRead;    /* writeErr: 1 = 쓰기가 끝나면 오류, 2 = Flash_WritePage 가 바로 HAL_ERROR. fastRead: 읽기 0 µs */
+static uint32_t readErrAt;            /* 0 이 아니면 그 번째 Flash_Read 가 오류로 끝남 */
+
+static void FlashOp(void) { if (writeUnchecked) opBeforeCheck++; }
 
 static uint64_t NowUs(void)
 {
@@ -69,14 +80,15 @@ uint32_t HAL_RCC_GetPCLK1Freq(void) { return 50000000u; }
 HAL_StatusTypeDef HAL_UART_Init(UART_HandleTypeDef *h)
 {
   lineBaud = h->Init.BaudRate;
+  h->gState = h->RxState = HAL_UART_STATE_READY;
   return HAL_OK;
 }
 
 HAL_StatusTypeDef HAL_UART_Abort(UART_HandleTypeDef *h)
 {
-  (void)h;
   rxOn = 0;
   txPending = 0;
+  h->gState = h->RxState = HAL_UART_STATE_READY;
   return HAL_OK;
 }
 
@@ -92,7 +104,9 @@ HAL_StatusTypeDef HAL_UART_Transmit_DMA(UART_HandleTypeDef *h, const uint8_t *p,
 
 HAL_StatusTypeDef HAL_UARTEx_ReceiveToIdle_DMA(UART_HandleTypeDef *h, uint8_t *p, uint16_t n)
 {
-  (void)h;
+  if (h->RxState != HAL_UART_STATE_READY) return HAL_BUSY;   /* HAL 과 같음: 이미 수신 중이면 DMA 를 건드리지 않음 */
+  if (rxFail) { rxFail--; return HAL_ERROR; }                /* HAL_DMA_Start_IT 실패: RxState 는 READY 로 남음 */
+  h->RxState = HAL_UART_STATE_BUSY_RX;
   rxBuf = p;
   rxSize = n;
   rxPos = 0;
@@ -103,7 +117,11 @@ HAL_StatusTypeDef HAL_UARTEx_ReceiveToIdle_DMA(UART_HandleTypeDef *h, uint8_t *p
 /* ---------- 플래시 대역 ---------- */
 const FlashChip *Flash_Chip(void) { return chipKnown ? &w25q32 : NULL; }
 uint8_t Flash_Busy(void) { return NowUs() < busyUntil; }
-uint8_t Flash_Error(void) { return flashErr; }
+uint8_t Flash_Error(void)
+{
+  if (!Flash_Busy()) writeUnchecked = 0;   /* 끝난 작업의 결과를 봄 */
+  return flashErr;
+}
 
 /* SPI 가 배선 한계보다 빠르면 읽은 바이트 일부의 비트가 틀린다 (MISO 샘플링 실패 흉내) */
 static void Noisy(uint8_t *p, uint32_t n)
@@ -117,6 +135,7 @@ static void Noisy(uint8_t *p, uint32_t n)
 HAL_StatusTypeDef Flash_ReadID(uint8_t *buf)
 {
   if (Flash_Busy()) return HAL_BUSY;
+  FlashOp();
   buf[1] = 0xEF; buf[2] = 0x40; buf[3] = 0x16;
   Noisy(buf + 1, 3);
   flashErr = 0;
@@ -129,10 +148,11 @@ HAL_StatusTypeDef Flash_Read(uint32_t addr, uint8_t *buf, uint16_t len)
   if (!chipKnown) return HAL_ERROR;   /* spi_flash.c 와 같음: 모르는 칩이면 읽기/쓰기 거부 */
   if (Flash_Busy()) return HAL_BUSY;
   if (addr > SIM_BYTES || len > SIM_BYTES - addr) return HAL_ERROR;
+  FlashOp();
   memcpy(buf + FLASH_HDR, mem + addr, len);
   Noisy(buf + FLASH_HDR, len);
-  flashErr = 0;
-  busyUntil = NowUs() + (uint64_t)len * 8u * spiDiv / 50u;   /* 8 bit × div / 50 MHz */
+  flashErr = (readErrAt && --readErrAt == 0u);
+  busyUntil = NowUs() + (fastRead ? 0u : (uint64_t)len * 8u * spiDiv / 50u);   /* 8 bit × div / 50 MHz */
   return HAL_OK;
 }
 
@@ -143,10 +163,13 @@ HAL_StatusTypeDef Flash_WritePage(uint32_t addr, uint8_t *buf)
   if (!chipKnown) return HAL_ERROR;
   if (Flash_Busy()) return HAL_BUSY;
   if ((addr & (FLASH_PAGE - 1u)) || addr >= SIM_BYTES) { badWrites++; return HAL_ERROR; }
+  FlashOp();
+  if (writeErr == 2u) { flashErr = 1; return HAL_ERROR; }   /* spi_flash.c: WREN 전송 시작 실패 / WEL 확인 실패가 바로 끝난 경우 */
   if ((addr & (SIM_BLOCK - 1u)) == 0u) { memset(mem + addr, 0xFF, SIM_BLOCK); us += eraseUs; erases++; }   /* spi_flash.c 와 같은 규칙 */
   for (i = 0; i < FLASH_PAGE; i++) mem[addr + i] &= buf[FLASH_HDR + i];
   writes++;
-  flashErr = 0;
+  flashErr = writeErr == 1u;
+  writeUnchecked = 1;
   busyUntil = NowUs() + us;
   return HAL_OK;
 }
@@ -155,6 +178,7 @@ HAL_StatusTypeDef Flash_SetClockDiv(uint8_t div)
 {
   if (div != 2u && div != 4u && div != 8u) return HAL_ERROR;
   if (Flash_Busy()) { clockWhileBusy++; return HAL_BUSY; }   /* app.c 가 idle 을 확인하고 불러야 함 → 0 이어야 정상 */
+  FlashOp();
   spiDiv = div;
   return HAL_OK;
 }
@@ -193,7 +217,7 @@ int sim_step(uint8_t *out, int *did)
   Link_Poll();
   d = Link_RxParse();
   d |= App_Poll();
-  if (txPending) {
+  if (txPending && !txHold) {
     memcpy(out, txPtr, txN);
     n = txN;
     txPending = 0;
@@ -205,7 +229,8 @@ int sim_step(uint8_t *out, int *did)
 
 const uint8_t *sim_mem(void) { return mem; }
 uint32_t sim_baud(void) { return lineBaud; }
-/* 0 쓰기 횟수, 1 지우기 횟수, 2 잘못된 주소 쓰기, 3 바쁠 때 SPI 클럭 변경 시도, 4 정렬 안 된 CRC 버퍼 */
+/* 0 쓰기 횟수, 1 지우기 횟수, 2 잘못된 주소 쓰기, 3 바쁠 때 SPI 클럭 변경 시도, 4 정렬 안 된 CRC 버퍼,
+ * 5 페이지 쓰기 결과를 보기 전에 시작한 플래시 작업 */
 uint32_t sim_stat(int which)
 {
   switch (which) {
@@ -213,6 +238,7 @@ uint32_t sim_stat(int which)
   case 1: return erases;
   case 2: return badWrites;
   case 3: return clockWhileBusy;
+  case 5: return opBeforeCheck;
   default: return crcMisaligned;
   }
 }
@@ -221,3 +247,17 @@ void sim_poke(uint32_t addr, uint8_t v) { mem[addr] = v; }   /* 테스트: 플�
 uint32_t sim_crc_word(uint32_t w) { CRC_HandleTypeDef h = { 0xFFFFFFFFu }; return HAL_CRC_Accumulate(&h, &w, 1); }
 int sim_flash_busy(void) { return Flash_Busy(); }
 void sim_chip(int known) { chipKnown = (uint8_t)known; }   /* 0 = JEDEC ID 가 표에 없는 칩 (Flash_Chip() == NULL) */
+void sim_load(uint32_t addr, const uint8_t *p, uint32_t n) { memcpy(mem + addr, p, n); }   /* 테스트: 플래시에 바로 씀 (업로드 없이) */
+void sim_fast_read(int on) { fastRead = (uint8_t)on; }       /* 읽기를 0 µs 로 (4 MiB CRC 같은 긴 읽기를 빨리) */
+void sim_flash_done(void) { busyUntil = 0; }                   /* 진행 중인 플래시 작업이 지금 끝남 */
+void sim_write_err(int mode) { writeErr = (uint8_t)mode; }     /* 0 정상, 1 쓰기가 끝나면 오류, 2 Flash_WritePage 가 바로 HAL_ERROR */
+void sim_read_err_at(uint32_t n) { readErrAt = n; }            /* 지금부터 n 번째 Flash_Read 가 오류로 끝남 (0 = 끔) */
+void sim_tx_hold(int on) { txHold = (uint8_t)on; }             /* 1: TX DMA 가 끝나지 않음 (회선이 느림) → TX 버퍼 두 개가 다 참 */
+void sim_rx_fail(uint32_t n) { rxFail = n; }                   /* 다음 n 번 RX DMA 시작 실패 */
+/* UART 오류(ORE/FE/NE, 또는 TX DMA 오류)로 HAL 이 RX DMA 를 멈추고 HAL_UART_ErrorCallback 을 부름 */
+void sim_uart_error(void)
+{
+  rxOn = 0;
+  huart.RxState = HAL_UART_STATE_READY;
+  Link_Error(&huart);
+}

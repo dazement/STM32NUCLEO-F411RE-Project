@@ -8,7 +8,8 @@
 
 typedef enum { HAL_OK = 0, HAL_ERROR = 1, HAL_BUSY = 2, HAL_TIMEOUT = 3 } HAL_StatusTypeDef;
 
-#define HAL_UART_STATE_READY 0x20u
+#define HAL_UART_STATE_READY   0x20u
+#define HAL_UART_STATE_BUSY_RX 0x22u
 #define UART_OVERSAMPLING_16 0x0000u
 #define UART_OVERSAMPLING_8  0x8000u
 

@@ -55,45 +55,58 @@ def frame(payload):
     return bytes([STX]) + payload + bytes([ETX, sum(payload) & 0xFF])
 
 
-def read_frame(port, timeout):
-    """MCU 가 보낸 다음 올바른 프레임의 payload. 시간 초과면 None. 깨진 프레임은 건너뛴다."""
-    end = time.monotonic() + timeout
+_CH_LEN = {ord('0'): 5, ord('9'): 4 + PAGE, ord('C'): 10}   # payload: '0''0' id[3] / '0''9' idxH idxL data[256] / '0''C' Crc[4] Len4[4]
 
-    def get(n):
-        buf = b''
-        while len(buf) < n:
+
+def _frame_len(p):
+    """p = STX 부터 읽은 바이트. 프레임 전체 길이 (STX ~ CHK), 모르는 머리면 0, 머리가 덜 왔으면 None."""
+    if len(p) < 2:
+        return None
+    if p[1] in (ACK, NACK):
+        return 1 + 2 + 2                             # STX code idx ETX CHK
+    if p[1] != ord('0'):
+        return 0
+    if len(p) < 3:
+        return None
+    n = _CH_LEN.get(p[2])
+    return n + 3 if n else 0
+
+
+def read_frame(port, timeout):
+    """MCU 가 보낸 다음 올바른 프레임의 payload. 시간 초과면 None.
+
+    깨진 후보(머리/ETX/체크섬)는 STX 1 B 만 버리고 이미 읽은 바이트에서 다음 STX 를 다시 찾는다 (잘린 프레임 뒤에 붙은 프레임을 살림).
+    읽은 바이트는 이 호출 안에서만 들고 있고(호출 사이 캐시 없음 → reset_input_buffer 가 그대로 정확), 지금 후보 길이까지만 읽는다.
+    shortcut: 깨진 긴 후보('0''9' 263 B) 안에서 찾은 프레임 뒤에 이미 읽은 바이트가 남으면 버려진다 (그 다음 프레임 하나를 잃을 수 있음)"""
+    end = time.monotonic() + timeout
+    pending = bytearray()
+
+    def fill(n):                                     # pending 이 n B 가 될 때까지 읽음. 시간 초과면 False
+        while len(pending) < n:
             if time.monotonic() > end:
-                return None
-            buf += port.read(n - len(buf))
-        return buf
+                return False
+            pending.extend(port.read(n - len(pending)))
+        return True
 
     while True:
-        b = get(1)
-        if b is None:
-            return None
-        if b[0] != STX:
-            continue
-        head = get(1)
-        if head is None:
-            return None
-        if head[0] in (ACK, NACK):
-            n = 2                                   # code idx
-        elif head[0] == ord('0'):
-            ch = get(1)
-            if ch is None:
+        i = pending.find(STX)
+        del pending[:i if i >= 0 else len(pending)]  # 다음 STX 앞(없으면 전부)은 버림
+        if not pending:
+            if not fill(1):
                 return None
-            head += ch
-            n = {ord('0'): 5, ord('9'): 4 + PAGE, ord('C'): 10}.get(ch[0])   # '0''0' id[3] / '0''9' idxH idxL data[256] / '0''C' Crc[4] Len4[4]
-            if n is None:
-                continue
-        else:
             continue
-        rest = get(n - len(head) + 2)
-        if rest is None:
-            return None
-        payload = head + rest[:-2]
-        if rest[-2] == ETX and rest[-1] == sum(payload) & 0xFF:
-            return payload
+        n = _frame_len(pending)
+        if n is None:                                # 머리 (code / '0' 채널) 가 덜 옴
+            if not fill(len(pending) + 1):
+                return None
+            continue
+        if n:
+            if not fill(n):
+                return None
+            payload = bytes(pending[1:n - 2])
+            if pending[n - 2] == ETX and pending[n - 1] == sum(payload) & 0xFF:
+                return payload
+        del pending[0]                               # 깨진 후보: STX 1 B 만 버리고 다시 찾음
 
 
 def wait_ack(port, idx, timeout):
@@ -214,6 +227,8 @@ def upload(port, data, addr, window=8, timeout=3.0, tries=5):
     MCU 는 순서가 어긋난 프레임을 조용히 버리고, 마지막 ACK 는 모든 페이지가 플래시에 들어간 뒤 보낸다.
     window=1 이면 예전 stop-and-wait 와 같다.
     """
+    if not data:
+        raise LinkError('빈 파일은 업로드할 수 없음 (MCU 도 Size 0 을 NACK)')
     if addr % FLASH_BLOCK or addr + len(data) > FLASH_BYTES:
         raise LinkError('addr 는 64 KB 정렬(0x10000 배수), addr+파일크기 <= 4 MiB')
     if not 1 <= window <= WINDOW_MAX:
@@ -288,6 +303,9 @@ def gray_recv(port, addr, length=0):
         idx += 1
         if total is None:
             total = int.from_bytes(buf[2:6], 'little')   # 첫 프레임 = 흑백 BMP 헤더의 bfSize
+            # 체크섬이 우연히 맞은 깨진 헤더면 엉뚱한 크기를 기다리거나(최대 4 GiB) 잘라 저장하므로 바로 중단
+            if buf[:2] != b'BM' or not GRAY_HDR <= total <= GRAY_HDR + FLASH_BYTES:
+                raise LinkError(f'흑백 헤더가 이상함 (시작 {bytes(buf[:2])!r}, bfSize {total})')
         if idx % 256 == 0:
             print(f'\r{len(buf) >> 10} / {total >> 10} KiB  {time.perf_counter() - t:.0f} s', end='', flush=True)
     print()
@@ -461,6 +479,35 @@ def selftest():
         assert False, 'NACK 는 중단해야 함'
     except LinkError:
         pass
+
+    # read_frame 다시 맞춤: 깨진 후보는 STX 1 B 만 버리고 이미 읽은 바이트에서 다음 STX 를 찾는다.
+    # 잘린 ACK 바로 뒤 ACK / 모르는 채널 바이트가 STX / 잘린 '0''9'(263 B 후보) 안의 ACK. 후보 길이까지만 읽으므로 그 뒤 프레임은 다음 호출이 받는다
+    ack = lambda i: frame(bytes([ACK, i]))
+    s = io.BytesIO(ack(5)[:2] + ack(5) + b'\x02\x30' + ack(6) + g[:100] + ack(9) + bytes(200) + ack(10))
+    assert [read_frame(s, 0.05) for _ in range(5)] == [bytes([ACK, 5]), bytes([ACK, 6]), bytes([ACK, 9]), bytes([ACK, 10]), None]
+
+    # gray_recv: 첫 프레임이 'BM' 이 아니거나 bfSize 가 GRAY_HDR ~ GRAY_HDR + 4 MiB 밖이면 바로 LinkError (엉뚱한 크기를 기다리지 않음)
+    class Script(io.BytesIO):                        # 미리 적어 둔 MCU 응답을 읽어 주는 포트. 보낸 요청은 버림
+        def write(self, b):
+            return len(b)
+
+        def reset_input_buffer(self):
+            pass
+    hdr = gray_reference(make_bmp(3, 2, bytes(18)))[:PAGE]
+    for bad in (b'XX' + hdr[2:], hdr[:2] + (GRAY_HDR - 1).to_bytes(4, 'little') + hdr[6:],
+                hdr[:2] + (GRAY_HDR + FLASH_BYTES + 1).to_bytes(4, 'little') + hdr[6:]):
+        try:
+            gray_recv(Script(frame(bytes([ACK, ord('9')])) + frame(b'09\x00\x00' + bad)), 0)
+            assert False, '깨진 흑백 헤더는 거부해야 함'
+        except LinkError as e:
+            assert '흑백 헤더' in str(e), e
+    # upload: 빈 데이터는 보내기 전에 거부
+    f = FakeMcu()
+    try:
+        upload(f, b'', 0)
+        assert False, '빈 데이터는 거부해야 함'
+    except LinkError as e:
+        assert '빈 파일' in str(e) and f.dl is None, e
 
     # CRC: CRC-32/MPEG-2 확인값, STM32 CRC 장치에 워드 0x12345678 하나 → 0xDF8A8A2B (ST 예제 값)
     assert crc32_mpeg2(b'123456789') == 0x0376E6E7

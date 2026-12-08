@@ -33,10 +33,17 @@ static uint8_t gq[GQ_SIZE];
 static uint32_t gqHead, gqTail;
 
 static uint8_t idBuf[4], idPending;
+static uint8_t nackPending, nackIdx;         /* TX 버퍼가 가득 찼을 때 에러 NACK 를 놓치지 않고 다음 폴에서 송신 */
 
 /* 업로드 중인 PC 는 '0''8' 만 보낸다. 다른 명령이 왔다 = PC 가 업로드 도중 사라졌다가 새로 연결.
  * 시간 초과로는 업로드를 취소하지 않으므로 여기서 남은 업로드를 버린다 (쓰던 페이지는 DlStep 이 마무리) */
 static void NewSession(void);
+
+static void SendNack(uint8_t idx)
+{
+  if (Link_TxAlloc()) Link_Nack(idx);
+  else { nackPending = 1; nackIdx = idx; }
+}
 
 static uint32_t Be32(const uint8_t *p)   /* 책의 FileSize 조립은 [9]<<16 오타가 있었음 */
 {
@@ -48,7 +55,7 @@ static uint8_t Ch0Func(void)
 {
   NewSession();
   if (rb.state || idPending) { Link_Nack('0'); return 1; }
-  if (Flash_Busy()) return 0;
+  if (pageWriting || Flash_Busy()) return 0;
   if (Flash_ReadID(idBuf) != HAL_OK) Link_Nack('0');
   else idPending = 1;
   return 1;
@@ -104,7 +111,7 @@ static uint8_t Ch8Start(const uint8_t *f)
   /* 블록(W25Q32: 64 KB) 정렬. 블록 첫 페이지마다 그 블록 전체를 지우므로 지워지는 범위는 addr ~ (addr+size 를 블록 단위로 올림).
    * addr 이 블록 정렬이고 칩 크기가 블록의 배수라(spi_flash.c Match 가 확인) size <= c->size - addr 이면 그 범위도 플래시 안.
    * 모르는 칩(c == NULL)이면 NACK */
-  if (!c || f[4] != 0x31u || f[5] != 0u || (addr & (c->block - 1u)) || addr >= c->size || size == 0u || size > c->size - addr) {
+  if (!c || f[3] != 0x20u || f[4] != 0x31u || f[5] != 0u || (addr & (c->block - 1u)) || addr >= c->size || size == 0u || size > c->size - addr) {
     Link_Nack(f[5]);
     return 1;
   }
@@ -149,12 +156,12 @@ static uint8_t DlStep(void)
     pageWriting = 0;
     pageFull[pageR] = 0;
     pageR = (pageR + 1u) & (PAGE_RING - 1u);
-    if (Flash_Error() && dl.active) { DlAbort(); Link_Nack(dl.pre); }
+    if (Flash_Error() && dl.active) { uint8_t idx = dl.pre; DlAbort(); SendNack(idx); }
     return 1;
   }
   if (pageFull[pageR]) {
     if (Flash_Busy()) return 0;
-    if (Flash_WritePage(pageAddr[pageR], page[pageR]) != HAL_OK) { DlAbort(); Link_Nack(dl.pre); return 1; }
+    if (Flash_WritePage(pageAddr[pageR], page[pageR]) != HAL_OK) { uint8_t idx = dl.pre; DlAbort(); SendNack(idx); return 1; }
     pageWriting = 1;
     return 1;
   }
@@ -199,22 +206,26 @@ static void CrcFeed(const uint8_t *p, uint32_t n)
 static void RbFail(void)
 {
   rb.state = RB_IDLE;
-  Link_Nack('9');
+  SendNack('9');
 }
 
 static uint8_t Ch9Func(const uint8_t *f)
 {
-  uint32_t len = Be32(f + 7);
+  uint32_t len = Be32(f + 7), len4;
   const FlashChip *c = Flash_Chip();
 
   NewSession();
   if (rb.state || idPending) { Link_Nack('9'); return 1; }
-  if (Flash_Busy()) return 0;
+  if (pageWriting || Flash_Busy()) return 0;
   rb.base = Be32(f + 3);
   rb.size = c ? c->size : 0u;                /* 모르는 칩이면 0 → 아래에서 NACK */
-  if (rb.size < BMP_HDR || rb.base > rb.size - BMP_HDR || len > rb.size - rb.base - 3u || (len && len < BMP_HDR)
-      || Flash_Read(rb.base, row[0], BMP_HDR) != HAL_OK) { Link_Nack('9'); return 1; }
-  rb.len4 = (len + 3u) & ~3u;                /* 0 이면 헤더를 읽은 뒤 픽셀 끝으로 정함 */
+  if (rb.size < BMP_HDR || rb.base > rb.size - BMP_HDR || len > rb.size - rb.base || (len && len < BMP_HDR)) {
+    Link_Nack('9');
+    return 1;
+  }
+  len4 = (len + 3u) & ~3u;                   /* 0 이면 헤더를 읽은 뒤 픽셀 끝으로 정함 */
+  if (len4 > rb.size - rb.base || Flash_Read(rb.base, row[0], BMP_HDR) != HAL_OK) { Link_Nack('9'); return 1; }
+  rb.len4 = len4;
   rb.state = RB_HDR;
   return 1;
 }
@@ -240,7 +251,7 @@ static uint8_t RbStep(void)
     if (Flash_Busy() || !Link_TxAlloc()) return 0;
     rb.state = RB_IDLE;
     if (Flash_Error() || Bmp_Parse(row[0] + FLASH_HDR, &rb.bi) != 0 || rb.bi.strideIn > ROW_MAX) { Link_Nack('9'); return 1; }
-    dataEnd = (uint64_t)rb.bi.off + rb.bi.strideIn * rb.bi.rows;   /* off 는 파일 값이라 64 비트로 */
+    dataEnd = (uint64_t)rb.bi.off + (uint64_t)rb.bi.strideIn * rb.bi.rows;   /* off 는 파일 값이라 64 비트로 */
     if (rb.len4 == 0u) rb.len4 = dataEnd > rb.size ? rb.size + 4u : ((uint32_t)dataEnd + 3u) & ~3u;   /* 범위 밖이면 아래에서 NACK */
     /* 행 크기가 4 의 배수여야 모든 행이 같은 정렬(off & 3)로 시작해 CRC 워드를 행 버퍼에서 바로 넣을 수 있다 */
     if ((rb.bi.strideIn & 3u) || dataEnd > rb.len4 || rb.len4 > rb.size - rb.base) { Link_Nack('9'); return 1; }
@@ -326,7 +337,7 @@ static uint8_t Ch6Func(const uint8_t *f)
 {
   NewSession();
   if (rb.state || idPending) { Link_Nack('6'); return 1; }
-  if (Flash_Busy()) return 0;                /* 쓰던 페이지/블록 지우기가 끝날 때까지 큐에 둔다 */
+  if (pageWriting || Flash_Busy()) return 0; /* 쓰던 페이지/블록 지우기가 끝날 때까지 큐에 둔다 */
   if (Flash_SetClockDiv(f[3]) != HAL_OK) { Link_Nack('6'); return 1; }
   Link_Ack('6');
   return 1;
@@ -363,6 +374,7 @@ uint16_t App_FrameLen(const uint8_t *h, uint16_t n)
 
 uint8_t App_Dispatch(const uint8_t *f)
 {
+  if (nackPending) return 0;                 /* 직전 오류 NACK 를 먼저 보낸 뒤 새 명령 처리 */
   switch (f[2]) {
   case '0': return Ch0Func();
   case '6': return Ch6Func(f);
@@ -381,9 +393,14 @@ uint8_t App_Dispatch(const uint8_t *f)
 
 uint8_t App_Poll(void)
 {
-  uint8_t did;
+  uint8_t did = 0;
 
-  did  = DlStep();
+  if (nackPending && Link_TxAlloc()) {
+    nackPending = 0;
+    Link_Nack(nackIdx);
+    did = 1;
+  }
+  did |= DlStep();
   did |= RbStep();
   did |= IdStep();
   return did;
