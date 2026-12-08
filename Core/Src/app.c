@@ -1,0 +1,242 @@
+/* 응용 계층 - app.h 참고 */
+#include <string.h>
+#include "app.h"
+#include "uart_link.h"
+#include "spi_flash.h"
+#include "bmp_gray.h"
+
+#define ROW_MAX    6144u       /* shortcut: 24-bit 한 행 6144 B(폭 2048 px)까지만. 더 넓은 이미지는 행을 나눠 읽도록 바꿀 것 */
+#define GQ_SIZE    8192u       /* 2의 거듭제곱: 회색 헤더 1078 B + 행 여러 개 */
+
+static struct { uint8_t active, finishing, pre; uint32_t addr, left; } dl;
+static uint8_t page[2][FLASH_HDR + FLASH_PAGE];
+static uint32_t pageAddr[2];
+static uint8_t pageFull[2], pageW, pageR, pageWriting;
+
+enum { RB_IDLE, RB_HDR, RB_ROWS };
+static struct { uint8_t state, reading; uint16_t idx; uint32_t base, next, conv; BmpInfo bi; } rb;
+static uint8_t row[2][FLASH_HDR + ROW_MAX];
+static uint8_t rowState[2];   /* 0 비었음, 1 DMA 읽는 중, 2 변환 대기 */
+static uint8_t gq[GQ_SIZE];
+static uint32_t gqHead, gqTail;
+
+static uint8_t idBuf[4], idPending;
+
+static uint32_t Be32(const uint8_t *p)   /* 책의 FileSize 조립은 [9]<<16 오타가 있었음 */
+{
+  return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+/* ---------- Ch0: JEDEC ID (배선 확인) ---------- */
+static uint8_t Ch0Func(void)
+{
+  if (dl.active || rb.state || idPending) { Link_Nack('0'); return 1; }
+  if (Flash_Busy()) return 0;
+  if (Flash_ReadID(idBuf) != HAL_OK) Link_Nack('0');
+  else idPending = 1;
+  return 1;
+}
+
+static uint8_t IdStep(void)
+{
+  uint8_t *f;
+
+  if (!idPending || Flash_Busy() || (f = Link_TxAlloc()) == NULL) return 0;
+  idPending = 0;
+  if (Flash_Error()) { Link_Nack('0'); return 1; }
+  f[1] = '0';
+  f[2] = '0';
+  memcpy(f + 3, idBuf + 1, 3);
+  Link_TxFrame(f, 5);
+  return 1;
+}
+
+/* ---------- Ch8: PC → 플래시 다운로드 (책 Channel8Func) ---------- */
+static void DlAbort(void)
+{
+  dl.active = dl.finishing = 0;
+  pageFull[0] = pageFull[1] = 0;   /* 쓰고 있던 페이지는 DlStep 이 끝까지 마무리 */
+}
+
+static uint8_t Ch8Start(const uint8_t *f)
+{
+  uint32_t addr = Be32(f + 6), size = Be32(f + 10);
+
+  if (rb.state || idPending) { Link_Nack(f[5]); return 1; }
+  if (pageWriting) return 0;   /* 취소된 쓰기가 끝날 때까지 프레임을 큐에 둔다 */
+  if (f[4] != 0x31u || f[5] != 0u || (addr & 0xFFFu) || addr >= FLASH_BYTES || size == 0u || size > FLASH_BYTES - addr) {
+    Link_Nack(f[5]);
+    return 1;
+  }
+  dl.active = 1;
+  dl.finishing = 0;
+  dl.pre = 0;
+  dl.addr = addr;
+  dl.left = size;
+  pageW = pageR = 0;
+  Link_Ack(0);
+  return 1;
+}
+
+static uint8_t Ch8Data(const uint8_t *f)
+{
+  uint8_t idx = f[3];
+
+  if (idx == dl.pre) {                       /* ACK 가 늦거나 사라져 PC 가 재전송: 다시 쓰지 않고 ACK 만 */
+    if (!dl.finishing) Link_Ack(idx);
+    return 1;
+  }
+  if (idx != (uint8_t)(dl.pre + 1u)) { Link_Nack(idx); DlAbort(); return 1; }   /* 255 → 0 넘김 포함 */
+  if (pageFull[pageW]) return 0;             /* 두 페이지 모두 사용 중(섹터 지우는 중): 큐에 두고 나중에 ACK */
+  memcpy(page[pageW] + FLASH_HDR, f + 4, FLASH_PAGE);
+  pageAddr[pageW] = dl.addr;
+  pageFull[pageW] = 1;
+  pageW ^= 1u;
+  dl.addr += FLASH_PAGE;
+  dl.left -= (dl.left < FLASH_PAGE) ? dl.left : FLASH_PAGE;
+  dl.pre = idx;
+  if (dl.left == 0u) dl.finishing = 1;       /* 마지막 ACK 는 모든 페이지가 플래시에 들어간 뒤 */
+  else Link_Ack(idx);                        /* 빈 페이지에 복사했으니 바로 ACK → 다음 프레임 수신과 쓰기가 겹친다 */
+  return 1;
+}
+
+static uint8_t DlStep(void)
+{
+  if (pageWriting) {
+    if (Flash_Busy()) return 0;
+    pageWriting = 0;
+    pageFull[pageR] = 0;
+    pageR ^= 1u;
+    if (Flash_Error() && dl.active) { DlAbort(); Link_Nack(dl.pre); }
+    return 1;
+  }
+  if (pageFull[pageR]) {
+    if (Flash_Busy()) return 0;
+    if (Flash_WritePage(pageAddr[pageR], page[pageR]) != HAL_OK) { DlAbort(); Link_Nack(dl.pre); return 1; }
+    pageWriting = 1;
+    return 1;
+  }
+  if (dl.finishing && Link_TxAlloc()) {
+    dl.active = dl.finishing = 0;
+    Link_Ack(dl.pre);
+    return 1;
+  }
+  return 0;
+}
+
+/* ---------- Ch9: 플래시 → 흑백 변환 → PC ---------- */
+static void GqPut(const uint8_t *p, uint32_t n)
+{
+  while (n--) gq[gqHead++ & (GQ_SIZE - 1u)] = *p++;
+}
+
+static uint8_t Ch9Func(const uint8_t *f)
+{
+  if (dl.active || rb.state || idPending) { Link_Nack('9'); return 1; }
+  if (Flash_Busy()) return 0;
+  rb.base = Be32(f + 3);
+  if (rb.base > FLASH_BYTES - BMP_HDR || Flash_Read(rb.base, row[0], BMP_HDR) != HAL_OK) { Link_Nack('9'); return 1; }
+  rb.state = RB_HDR;
+  return 1;
+}
+
+static uint8_t RbStep(void)
+{
+  uint8_t did = 0, *f, *p;
+  uint16_t i;
+
+  if (rb.state == RB_HDR) {
+    if (Flash_Busy() || !Link_TxAlloc()) return 0;
+    rb.state = RB_IDLE;
+    if (Flash_Error() || Bmp_Parse(row[0] + FLASH_HDR, &rb.bi) != 0 || rb.bi.strideIn > ROW_MAX
+        || rb.bi.off + (uint64_t)rb.bi.strideIn * rb.bi.rows > FLASH_BYTES - rb.base) {
+      Link_Nack('9');
+      return 1;
+    }
+    Link_Ack('9');
+    Bmp_GrayHeader(&rb.bi, row[1]);   /* row[1] 은 아직 비어 있으니 헤더 조립 자리로 씀 */
+    gqHead = gqTail = 0;
+    GqPut(row[1], GRAY_HDR);
+    rb.next = rb.conv = 0;
+    rb.idx = 0;
+    rb.reading = 0;
+    rowState[0] = rowState[1] = 0;
+    rb.state = RB_ROWS;
+    return 1;
+  }
+  if (rb.state != RB_ROWS) return 0;
+
+  if (rb.reading && !Flash_Busy()) {                           /* 한 행 DMA 읽기 끝 */
+    if (Flash_Error()) { rb.state = RB_IDLE; Link_Nack('9'); return 1; }
+    rowState[(rb.next - 1u) & 1u] = 2;
+    rb.reading = 0;
+    did = 1;
+  }
+  if (!rb.reading && rb.next < rb.bi.rows && rowState[rb.next & 1u] == 0u) {   /* 다음 행을 다른 버퍼로 읽기 시작 */
+    if (Flash_Read(rb.base + rb.bi.off + rb.next * rb.bi.strideIn, row[rb.next & 1u], (uint16_t)rb.bi.strideIn) != HAL_OK) {
+      rb.state = RB_IDLE;
+      Link_Nack('9');
+      return 1;
+    }
+    rowState[rb.next & 1u] = 1;
+    rb.reading = 1;
+    rb.next++;
+    did = 1;
+  }
+  if (rb.conv < rb.bi.rows && rowState[rb.conv & 1u] == 2u && GQ_SIZE - (gqHead - gqTail) >= rb.bi.strideOut) {
+    p = row[rb.conv & 1u] + FLASH_HDR;                         /* DMA 가 다음 행을 읽는 동안 이 행을 변환 */
+    Bmp_GrayRow(p, rb.bi.w, rb.bi.strideOut);
+    GqPut(p, rb.bi.strideOut);
+    rowState[rb.conv & 1u] = 0;
+    rb.conv++;
+    did = 1;
+  }
+  /* 256 B 씩 잘라 프레임으로. 마지막 프레임은 0 으로 채움(PC 는 bfSize 만큼만 저장) */
+  while ((gqHead - gqTail >= FLASH_PAGE || (rb.conv == rb.bi.rows && gqHead != gqTail)) && (f = Link_TxAlloc()) != NULL) {
+    f[1] = '0';
+    f[2] = '9';
+    f[3] = (uint8_t)(rb.idx >> 8);
+    f[4] = (uint8_t)rb.idx;
+    for (i = 0; i < FLASH_PAGE; i++) f[5u + i] = (gqHead != gqTail) ? gq[gqTail++ & (GQ_SIZE - 1u)] : 0u;
+    Link_TxFrame(f, 4u + FLASH_PAGE);
+    rb.idx++;
+    did = 1;
+  }
+  if (rb.conv == rb.bi.rows && gqHead == gqTail) { rb.state = RB_IDLE; did = 1; }
+  return did;
+}
+
+/* ---------- uart_link 훅 ---------- */
+uint16_t App_FrameLen(uint8_t ch)
+{
+  switch (ch) {
+  case '0': return 5u;                                 /* STX '0''0' ETX CHK */
+  case '8': return dl.active ? LINK_FRAME_MAX : 16u;   /* 데이터 / 시작(0x20 0x31 idx Addr[4] Size[4]) */
+  case '9': return 9u;                                 /* STX '0''9' Addr[4] ETX CHK */
+  default:  return 0u;
+  }
+}
+
+uint8_t App_Dispatch(const uint8_t *f)
+{
+  switch (f[2]) {
+  case '0': return Ch0Func();
+  case '8': return dl.active ? Ch8Data(f) : Ch8Start(f);
+  default:  return Ch9Func(f);
+  }
+}
+
+void App_OnTimeout(void)
+{
+  DlAbort();
+}
+
+uint8_t App_Poll(void)
+{
+  uint8_t did;
+
+  did  = DlStep();
+  did |= RbStep();
+  did |= IdStep();
+  return did;
+}

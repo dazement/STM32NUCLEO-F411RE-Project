@@ -32,7 +32,9 @@ PC ◀──UART────────── MCU ◀──SPI── (행 단�
 
 ```
 Core/Inc, Core/Src
-  main.c         프레임 해석, 채널 0/8/9 처리, RX 큐, TX 핑퐁, 메인 루프
+  main.c         CubeMX 초기화와 메인 루프 (Link_TxPump → Link_RxParse → App_Poll → __WFI)
+  uart_link.c    UART 링크: RX DMA → 원형 큐, 프레임 해석(STX/ETX/CHK, 시간 초과), TX 핑퐁, ACK/NACK
+  app.c          채널 0/8/9 상태 머신 (JEDEC ID, 업로드, 흑백 변환). App_* 훅으로 프레임을 받음
   spi_flash.c    W25Q32 드라이버 (인터럽트로 진행하는 논블로킹 상태 머신)
   bmp_gray.c     BMP 헤더 검사, 흑백 헤더 생성, 행 단위 변환 (HAL 없음)
 pc/
