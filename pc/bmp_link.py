@@ -4,19 +4,37 @@
   python3 bmp_link.py /dev/cu.usbmodemXXXX id                 # W25Q32 JEDEC ID (배선 확인)
   python3 bmp_link.py /dev/cu.usbmodemXXXX upload in.bmp      # PC -> UART -> MCU -> SPI -> 플래시
   python3 bmp_link.py /dev/cu.usbmodemXXXX gray out.bmp       # 플래시 -> MCU 흑백 변환 -> UART -> PC
+  python3 bmp_link.py /dev/cu.usbmodemXXXX run in.bmp --label 115200-1
+                                                              # upload → gray → PC 기준값과 비교, 시간 기록
   python3 bmp_link.py test                                    # 보드 없이 자체 점검
+
+run 결과는 pc/results/timings.csv 에 한 줄씩 쌓이고, 받은 흑백 BMP 는 pc/results/<이름>_gray.bmp.
 
 Windows 는 PORT 자리에 COM5 처럼 (장치 관리자 → 포트 → STLink Virtual COM Port).
 pip3 install pyserial 필요 (test 는 불필요).
 """
 import argparse
+import contextlib
+import csv
+import datetime
 import io
+import os
 import sys
+import tempfile
 import time
 
 STX, ETX, ACK, NACK = 0x02, 0x03, 0x79, 0x1F
 PAGE = 256
 FLASH_BYTES = 4 << 20
+BMP_HDR = 54
+GRAY_HDR = 54 + 256 * 4
+ROW_MAX = 6144                                       # 펌웨어 app.c 의 한 행 버퍼 크기
+RESULTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'results')
+CSV_FIELDS = ['time', 'label', 'baud', 'file', 'bytes', 'upload_s', 'gray_s', 'total_s', 'result', 'note']
+
+
+class LinkError(Exception):
+    """통신 실패 (ACK 없음, NACK, 프레임 유실). run 은 잡아서 FAIL 로 기록한다."""
 
 
 def frame(payload):
@@ -71,7 +89,7 @@ def wait_ack(port, idx, timeout):
         if p is None:
             break
         if p[0] == NACK:
-            sys.exit(f'MCU NACK (idx {p[1]:#04x})')
+            raise LinkError(f'MCU NACK (idx {p[1]:#04x})')
         if p[0] == ACK and p[1] == idx:
             return True
         # 다른 번호 ACK = 재전송 때문에 늦게 온 중복 ACK → 무시
@@ -84,7 +102,7 @@ def send_until_ack(port, f, idx, tries=5, timeout=2.0):
         port.write(f)
         if wait_ack(port, idx, timeout):
             return
-    sys.exit(f'frame {idx}: ACK 없음')
+    raise LinkError(f'frame {idx}: ACK 없음')
 
 
 def ident(port):
@@ -92,56 +110,162 @@ def ident(port):
     port.write(frame(b'00'))
     p = read_frame(port, 1.0)
     if p is None or p[:2] != b'00':
-        sys.exit(f'응답 이상: {p}')
+        raise LinkError(f'응답 이상: {p}')
     ok = p[2:] == b'\xef\x40\x16'
     print('JEDEC ID', p[2:].hex(' '), '(W25Q32 OK)' if ok else '(ef 40 16 이어야 함: 배선/전원 확인)')
 
 
-def upload(port, path, addr):
-    data = open(path, 'rb').read()
+def upload(port, data, addr):
+    """data 를 플래시 addr 에 쓴다. 걸린 시간(초) 반환 (시작 프레임 ~ 마지막 ACK)."""
     if addr % 4096 or addr + len(data) > FLASH_BYTES:
-        sys.exit('addr 는 4 KB 정렬, addr+파일크기 <= 4 MiB')
+        raise LinkError('addr 는 4 KB 정렬, addr+파일크기 <= 4 MiB')
+    t = time.perf_counter()
     port.reset_input_buffer()
     # 책 Ch8 시작 프레임: '0''8' 0x20(SPI flash) 0x31(write) idx=0 Addr[4] Size[4]
     send_until_ack(port, frame(b'08' + bytes([0x20, 0x31, 0x00]) + addr.to_bytes(4, 'big') + len(data).to_bytes(4, 'big')), 0, tries=3)
     n = (len(data) + PAGE - 1) // PAGE
-    t = time.monotonic()
     for k in range(n):
         idx = (k + 1) & 0xFF                        # 데이터 프레임 번호는 1 부터, 255 다음 0
         chunk = data[k * PAGE:(k + 1) * PAGE].ljust(PAGE, b'\xff')
         send_until_ack(port, frame(b'08' + bytes([idx]) + chunk), idx)
         if k % 256 == 255 or k == n - 1:
-            dt = time.monotonic() - t
+            dt = time.perf_counter() - t
             print(f'\r{(k + 1) * PAGE >> 10} / {n * PAGE >> 10} KiB  {dt:.0f} s', end='', flush=True)
     print('\n업로드 완료 (마지막 ACK = 플래시 쓰기 끝)')
+    return time.perf_counter() - t
 
 
-def gray(port, out, addr):
+def gray_recv(port, addr):
+    """플래시 addr 의 BMP 를 MCU 가 흑백으로 바꿔 보낸 바이트 (bfSize 만큼)."""
     port.reset_input_buffer()
     port.write(frame(b'09' + addr.to_bytes(4, 'big')))
     if not wait_ack(port, ord('9'), 2.0):
-        sys.exit('gray 요청 ACK 없음')
-    buf, total, idx, t = bytearray(), None, 0, time.monotonic()
+        raise LinkError('gray 요청 ACK 없음')
+    buf, total, idx, t = bytearray(), None, 0, time.perf_counter()
     while total is None or len(buf) < total:
         p = read_frame(port, 2.0)
         if p is None:
-            sys.exit(f'frame {idx}: 시간 초과')
+            raise LinkError(f'frame {idx}: 시간 초과')
         if p[0] == NACK:
-            sys.exit('MCU NACK (플래시 읽기 오류)')
+            raise LinkError('MCU NACK (플래시 읽기 오류)')
         if p[:2] != b'09':
             continue
         got = p[2] << 8 | p[3]
         if got != idx & 0xFFFF:
             # shortcut: MCU->PC 는 재전송 없음. 빠진 프레임이 실제로 생기면 PC 가 번호로 재요청하는 Ch 를 추가할 것
-            sys.exit(f'frame {got} != {idx} (프레임 유실)')
+            raise LinkError(f'frame {got} != {idx} (프레임 유실)')
         buf += p[4:]
         idx += 1
         if total is None:
             total = int.from_bytes(buf[2:6], 'little')   # 첫 프레임 = 흑백 BMP 헤더의 bfSize
         if idx % 256 == 0:
-            print(f'\r{len(buf) >> 10} / {total >> 10} KiB  {time.monotonic() - t:.0f} s', end='', flush=True)
-    open(out, 'wb').write(buf[:total])
-    print(f'\n{out} 저장 ({total} B)')
+            print(f'\r{len(buf) >> 10} / {total >> 10} KiB  {time.perf_counter() - t:.0f} s', end='', flush=True)
+    print()
+    return bytes(buf[:total])
+
+
+def gray(port, out, addr):
+    data = gray_recv(port, addr)
+    open(out, 'wb').write(data)
+    print(f'{out} 저장 ({len(data)} B)')
+
+
+# ---------- 검증: 펌웨어 bmp_gray.c 와 같은 계산을 PC 에서 ----------
+def bmp_info(h):
+    """bmp_gray.c Bmp_Parse 와 같은 검사. (w, h, rows, off, strideIn, strideOut)"""
+    if len(h) < BMP_HDR:
+        raise ValueError('BMP 헤더(54 B)보다 짧음')
+    u32 = lambda o: int.from_bytes(h[o:o + 4], 'little')
+    w = int.from_bytes(h[18:22], 'little', signed=True)
+    ht = int.from_bytes(h[22:26], 'little', signed=True)
+    if h[:2] != b'BM' or u32(14) < 40 or h[28] | h[29] << 8 != 24 or u32(30) != 0:
+        raise ValueError('24-bit 무압축 BMP 만 지원')
+    if not 0 < w <= 0xFFFF or ht == 0 or abs(ht) > 0xFFFF or u32(10) < BMP_HDR:
+        raise ValueError('폭/높이/오프셋 범위 밖')
+    return w, ht, abs(ht), u32(10), (w * 3 + 3) & ~3, (w + 3) & ~3
+
+
+def gray_reference(bmp):
+    """MCU 가 보내야 할 흑백 BMP: Bmp_GrayHeader + 행마다 Bmp_GrayRow."""
+    w, ht, rows, off, si, so = bmp_info(bmp)
+    if off + si * rows > len(bmp):
+        raise ValueError('파일이 헤더에 적힌 픽셀 데이터보다 짧음')
+    img = so * rows
+    h = bytearray(GRAY_HDR)
+    h[0:2] = b'BM'
+    h[2:6] = (GRAY_HDR + img).to_bytes(4, 'little')          # bfSize
+    h[10:14] = GRAY_HDR.to_bytes(4, 'little')                # bfOffBits
+    h[14:18] = (40).to_bytes(4, 'little')
+    h[18:22] = w.to_bytes(4, 'little')
+    h[22:26] = ht.to_bytes(4, 'little', signed=True)         # 원본 높이 부호 유지
+    h[26], h[28] = 1, 8
+    h[34:38] = img.to_bytes(4, 'little')
+    h[46:50] = (256).to_bytes(4, 'little')
+    for i in range(256):
+        h[54 + 4 * i:57 + 4 * i] = bytes([i, i, i])
+    out, pad = bytearray(h), bytes(so - w)
+    for r in range(rows):
+        s = bmp[off + r * si:off + r * si + 3 * w]           # B, G, R
+        out += bytes((29 * s[i] + 150 * s[i + 1] + 77 * s[i + 2] + 128) >> 8 for i in range(0, 3 * w, 3))
+        out += pad
+    return bytes(out)
+
+
+def compare(got, ref):
+    """(같은가, 설명)."""
+    if got == ref:
+        return True, ''
+    n = min(len(got), len(ref))
+    diff = [i for i in range(n) if got[i] != ref[i]]
+    note = f'길이 {len(got)} != {len(ref)}; ' if len(got) != len(ref) else ''
+    if diff:
+        note += f'{len(diff)} B 다름, 첫 위치 {diff[0]} (받음 {got[diff[0]]} / 기대 {ref[diff[0]]})'
+    return False, note.rstrip('; ')
+
+
+def log_csv(path, row):
+    os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+    new = not os.path.exists(path)
+    with open(path, 'a', newline='', encoding='utf-8') as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(CSV_FIELDS)
+        w.writerow(row)
+
+
+def run(port, path, addr, baud, label, out, csv_path):
+    """upload → gray → 비교. 구간 시간을 출력하고 csv 에 한 줄 추가. PASS 면 True."""
+    data = open(path, 'rb').read()
+    ref = gray_reference(data)                       # 몇 분짜리 업로드 전에 입력부터 확인
+    si = bmp_info(data)[4]
+    if si > ROW_MAX:
+        raise ValueError(f'한 행 {si} B > 펌웨어 한도 {ROW_MAX} B (폭 2048 px)')
+    t_up = t_gray = None
+    ok, note = False, ''
+    t0 = time.perf_counter()
+    try:
+        t_up = upload(port, data, addr)
+        t = time.perf_counter()
+        got = gray_recv(port, addr)
+        t_gray = time.perf_counter() - t
+        open(out, 'wb').write(got)
+        ok, note = compare(got, ref)
+    except LinkError as e:
+        note = str(e)
+    total = time.perf_counter() - t0
+    result = 'PASS' if ok else 'FAIL'
+
+    fmt = lambda v: '-' if v is None else f'{v:.2f}'
+    rate = lambda n, v: '' if not v else f'  ({n / 1024 / v:.2f} KiB/s)'
+    print(f'--- {label} @ {baud} baud, {os.path.basename(path)} {len(data)} B ---')
+    print(f'upload : {fmt(t_up)} s{rate(len(data), t_up)}')
+    print(f'gray   : {fmt(t_gray)} s{rate(len(ref), t_gray)}')
+    print(f'total  : {total:.2f} s')
+    print(f'result : {result}' + (f'  {note}' if note else f'  ({out} == PC 기준값, {len(ref)} B)'))
+    log_csv(csv_path, [datetime.datetime.now().isoformat(timespec='seconds'), label, baud, os.path.basename(path),
+                       len(data), fmt(t_up), fmt(t_gray), f'{total:.2f}', result, note])
+    print(f'기록: {csv_path}')
+    return ok
 
 
 def selftest():
@@ -160,31 +284,131 @@ def selftest():
     try:
         wait_ack(io.BytesIO(frame(bytes([NACK, 9]))), 9, 0.05)
         assert False, 'NACK 는 중단해야 함'
-    except SystemExit:
+    except LinkError:
         pass
+
+    # 흑백 기준값: test_bmp_gray.c 와 같은 픽셀 (흰색, 빨강, 파랑) → 255, 77, 29 + 패딩 0
+    b = make_bmp(3, -2, bytes([255, 255, 255, 0, 0, 255, 255, 0, 0]) * 2)
+    g = gray_reference(b)
+    assert len(g) == GRAY_HDR + 8 and g[2:6] == (GRAY_HDR + 8).to_bytes(4, 'little')
+    assert int.from_bytes(g[22:26], 'little', signed=True) == -2 and g[54 + 4 * 200:58 + 4 * 200] == bytes([200, 200, 200, 0])
+    assert g[GRAY_HDR:GRAY_HDR + 4] == bytes([255, 77, 29, 0])
+    for bad in (b[:28] + b'\x20' + b[29:], b[:30] + b'\x01' + b[31:], b[:-1]):   # 32-bit, RLE, 잘린 파일
+        try:
+            gray_reference(bad)
+            assert False, '거부해야 함'
+        except ValueError:
+            pass
+    assert compare(b'abc', b'abc') == (True, '')
+    assert compare(b'abX', b'abc')[1].startswith('1 B 다름, 첫 위치 2')
+
+    # run 전체를 가짜 MCU 로: 패딩 있는 폭 5, 여러 페이지(>256 B), bottom-up
+    px = bytes((i * 37) & 0xFF for i in range(41 * 7 * 3))
+    with tempfile.TemporaryDirectory() as d:
+        src, out, log = os.path.join(d, 'in.bmp'), os.path.join(d, 'out.bmp'), os.path.join(d, 't.csv')
+        open(src, 'wb').write(make_bmp(41, 7, px))
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert run(FakeMcu(), src, 0x1000, 115200, 'ok', out, log)
+            assert not run(FakeMcu(corrupt=True), src, 0x1000, 115200, 'bad', out, log)
+            assert not run(FakeMcu(nack=True), src, 0x1000, 115200, 'nack', out, log)
+        assert open(out, 'rb').read()[GRAY_HDR:] != gray_reference(make_bmp(41, 7, px))[GRAY_HDR:]   # 마지막은 corrupt 결과
+        rows = list(csv.reader(open(log, encoding='utf-8')))
+        assert rows[0] == CSV_FIELDS and [r[1] for r in rows[1:]] == ['ok', 'bad', 'nack']
+        assert [r[8] for r in rows[1:]] == ['PASS', 'FAIL', 'FAIL'] and rows[3][9].startswith('MCU NACK')
+        assert rows[1][6] != '-' and rows[3][6] == '-'
     print('self-test OK')
+
+
+def make_bmp(w, h, px):
+    """24-bit BMP. px = 행마다 B,G,R * w (패딩 없이), 행 순서는 파일 순서."""
+    si = (w * 3 + 3) & ~3
+    rows = b''.join(px[r * 3 * w:(r + 1) * 3 * w].ljust(si, b'\0') for r in range(abs(h)))
+    hdr = bytearray(BMP_HDR)
+    hdr[0:2] = b'BM'
+    hdr[2:6] = (BMP_HDR + len(rows)).to_bytes(4, 'little')
+    hdr[10:14] = BMP_HDR.to_bytes(4, 'little')
+    hdr[14:18] = (40).to_bytes(4, 'little')
+    hdr[18:22] = w.to_bytes(4, 'little')
+    hdr[22:26] = h.to_bytes(4, 'little', signed=True)
+    hdr[26], hdr[28] = 1, 24
+    return bytes(hdr) + rows
+
+
+class FakeMcu:
+    """펌웨어 프로토콜(Ch8 업로드, Ch9 흑백)을 흉내 내는 가짜 포트. 변환은 gray_reference 로 하므로
+    통신/시간/CSV 경로를 확인하는 용도. corrupt 는 픽셀 1 B 를 틀리게, nack 은 gray 요청을 거부."""
+
+    def __init__(self, corrupt=False, nack=False):
+        self.flash, self.rx, self.dl = bytearray(b'\xff' * 0x10000), bytearray(), None
+        self.corrupt, self.nack = corrupt, nack
+
+    def reset_input_buffer(self):
+        self.rx.clear()
+
+    def read(self, n):
+        b = bytes(self.rx[:n])
+        del self.rx[:n]
+        return b
+
+    def write(self, f):
+        p = f[1:-2]
+        assert f[0] == STX and f[-2] == ETX and f[-1] == sum(p) & 0xFF
+        if p[:2] == b'08' and self.dl is None:                       # 시작: 0x20 0x31 0x00 Addr[4] Size[4]
+            self.addr, self.left, self.dl = int.from_bytes(p[5:9], 'big'), int.from_bytes(p[9:13], 'big'), 0
+            self.rx += frame(bytes([ACK, 0]))
+        elif p[:2] == b'08':                                         # 데이터: idx data[256]
+            assert p[2] == (self.dl + 1) & 0xFF
+            self.flash[self.addr:self.addr + PAGE] = p[3:]
+            self.addr, self.left, self.dl = self.addr + PAGE, self.left - min(self.left, PAGE), p[2]
+            self.rx += frame(bytes([ACK, p[2]]))
+            if self.left == 0:
+                self.dl = None
+        elif p[:2] == b'09':
+            if self.nack:
+                self.rx += frame(bytes([NACK, ord('9')]))
+                return
+            a = int.from_bytes(p[2:6], 'big')
+            _, _, rows, off, si, _ = bmp_info(self.flash[a:a + BMP_HDR])
+            g = bytearray(gray_reference(bytes(self.flash[a:a + off + si * rows])))
+            if self.corrupt:
+                g[GRAY_HDR] ^= 1
+            self.rx += frame(bytes([ACK, ord('9')]))
+            for k in range(0, len(g), PAGE):
+                self.rx += frame(b'09' + (k // PAGE).to_bytes(2, 'big') + bytes(g[k:k + PAGE]).ljust(PAGE, b'\0'))
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('port', help='예: /dev/cu.usbmodem1103, COM5, 또는 test')
-    ap.add_argument('cmd', nargs='?', choices=['id', 'upload', 'gray'])
+    ap.add_argument('cmd', nargs='?', choices=['id', 'upload', 'gray', 'run'])
     ap.add_argument('file', nargs='?')
     ap.add_argument('--addr', type=lambda s: int(s, 0), default=0)
     ap.add_argument('--baud', type=int, default=115200)
+    ap.add_argument('--label', help='run: csv 에 남길 이름 (기본: 파일 이름)')
+    ap.add_argument('--out', help='run: 받은 흑백 BMP 경로 (기본: pc/results/<이름>_gray.bmp)')
+    ap.add_argument('--csv', default=os.path.join(RESULTS, 'timings.csv'), help='run: 기록 파일')
     a = ap.parse_args()
     if a.port == 'test':
         return selftest()
     if not a.cmd or (a.cmd != 'id' and not a.file):
         ap.error('cmd 와 file 이 필요')
     import serial                                    # test 는 pyserial 없이 돌도록 여기서 import
-    with serial.Serial(a.port, a.baud, timeout=0.05) as port:
-        if a.cmd == 'id':
-            ident(port)
-        elif a.cmd == 'upload':
-            upload(port, a.file, a.addr)
-        else:
-            gray(port, a.file, a.addr)
+    try:
+        with serial.Serial(a.port, a.baud, timeout=0.05) as port:
+            if a.cmd == 'id':
+                ident(port)
+            elif a.cmd == 'upload':
+                upload(port, open(a.file, 'rb').read(), a.addr)
+            elif a.cmd == 'gray':
+                gray(port, a.file, a.addr)
+            else:
+                stem = os.path.splitext(os.path.basename(a.file))[0]
+                out = a.out or os.path.join(RESULTS, stem + '_gray.bmp')
+                os.makedirs(os.path.dirname(out) or '.', exist_ok=True)
+                if not run(port, a.file, a.addr, a.baud, a.label or stem, out, a.csv):
+                    sys.exit(1)
+    except (LinkError, ValueError) as e:
+        sys.exit(str(e))
 
 
 if __name__ == '__main__':

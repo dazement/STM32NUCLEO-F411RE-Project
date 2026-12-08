@@ -57,7 +57,14 @@ pip3 install pyserial
 python3 pc/bmp_link.py /dev/cu.usbmodemXXXX id              # 배선 확인: JEDEC ID 출력
 python3 pc/bmp_link.py /dev/cu.usbmodemXXXX upload in.bmp   # PC → 플래시
 python3 pc/bmp_link.py /dev/cu.usbmodemXXXX gray out.bmp    # 플래시 → 흑백 변환 → PC
+python3 pc/bmp_link.py /dev/cu.usbmodemXXXX run in.bmp --label 115200-1   # 측정·검증
 ```
+
+`run` 은 upload → gray 를 이어서 하고 다음을 한다.
+- 업로드, 흑백 수신, 전체 걸린 시간과 KiB/s 출력
+- 받은 흑백 BMP 를 PC 에서 같은 식(`bmp_gray.c` 와 같은 계산)으로 만든 기준값과 바이트 단위로 비교 → PASS / FAIL
+- `pc/results/timings.csv` 에 `time, label, baud, file, bytes, upload_s, gray_s, total_s, result, note` 한 줄 추가 (통신 실패도 FAIL 로 기록)
+- 받은 파일은 `pc/results/<이름>_gray.bmp` (`--out` 으로 변경)
 
 - Windows 는 포트 자리에 `COM5` 처럼 쓴다 (장치 관리자 → 포트 → STLink Virtual COM Port).
 - `--addr 0x1000` 으로 플래시 시작 주소를 바꿀 수 있다 (4 KB 정렬). 기본값 0.

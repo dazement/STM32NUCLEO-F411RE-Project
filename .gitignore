@@ -17,3 +17,5 @@ Drivers/CMSIS/DSP/
 Drivers/CMSIS/NN/
 Drivers/CMSIS/RTOS/
 Drivers/CMSIS/RTOS2/
+# run 이 받은 흑백 BMP (timings.csv 는 기록으로 남김)
+pc/results/*.bmp
