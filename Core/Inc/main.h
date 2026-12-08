@@ -41,7 +41,6 @@ extern "C" {
 
 /* Exported constants --------------------------------------------------------*/
 /* USER CODE BEGIN EC */
-extern volatile uint8_t gEvent;   /* ISR 이 세움: main 이 이벤트를 놓친 채 __WFI() 로 잠들지 않게 */
 
 /* USER CODE END EC */
 

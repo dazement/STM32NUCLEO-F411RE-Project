@@ -32,18 +32,37 @@ PC ◀──UART────────── MCU ◀──SPI── (행 단�
 
 ```
 Core/Inc, Core/Src
-  main.c         CubeMX 초기화와 메인 루프 (Link_TxPump → Link_RxParse → App_Poll → __WFI)
+  main.c         CubeMX 초기화, 모듈 연결(Flash_Init / Link_Start), HAL 콜백, 메인 루프 (Link_Poll → Link_RxParse → App_Poll → __WFI)
+  app.c          채널 0/6/7/8/9 상태 머신 (JEDEC ID, SPI 클럭, baud, 업로드, 흑백 변환·CRC). App_* 훅으로 프레임을 받음
   uart_link.c    UART 링크: RX DMA → 원형 큐, 프레임 해석(STX/ETX/CHK, 시간 초과), TX 핑퐁, ACK/NACK, baud 전환·복귀
-  app.c          채널 0/8/9 상태 머신 (JEDEC ID, 업로드, 흑백 변환). App_* 훅으로 프레임을 받음
-  spi_flash.c    W25Q32 드라이버 (인터럽트로 진행하는 논블로킹 상태 머신)
+  spi_flash.c    SPI NOR 드라이버 (인터럽트로 진행하는 논블로킹 상태 머신) + 칩 표(chips[], 지금은 W25Q32)
   bmp_gray.c     BMP 헤더 검사, 흑백 헤더 생성, 행 단위 변환 (HAL 없음)
 pc/
   bmp_link.py    PC 쪽 명령 (id / upload / gray / run / test)
   test_bmp_gray.c  bmp_gray.c 호스트 단위 테스트
+  test_spi_flash.c spi_flash.c 호스트 단위 테스트 (SPI/TIM 대역: 명령 순서, WIP 대기·실패 판정, 칩 확인)
   test_gray_match.py + gray_file.c   bmp_gray.c == run 의 PC 기준값 확인
   test_link_sim.py + sim/            실제 uart_link.c/app.c 를 PC 에서 돌려 손실·지연 속 프로토콜 확인
 FinalProject.ioc   STM32CubeMX 설정
 ```
+
+### 계층
+
+```
+ main.c   CubeMX 초기화 · HAL 콜백(하나씩) · 메인 루프(WFI 한 곳)
+   │  Flash_Init(&hspi2, &htim3, CS 핀, Wake)  /  Link_Start(&huart2, Wake)
+   │  HAL_SPI_*/HAL_TIM_PeriodElapsed → Flash_Spi*/Flash_TimElapsed,  HAL_UART* → Link_RxEvent/TxCplt/Error
+   ▼
+ app.c    채널 처리. Flash_* · Link_* · Bmp_* 를 부르고, App_FrameLen/App_Dispatch 훅으로 프레임을 받음
+   │
+   ├─ uart_link.c   받은 UART 핸들만 씀. 끝나면 Wake() 로 알림
+   ├─ spi_flash.c   받은 SPI·TIM 핸들, CS 핀만 씀. 칩 값은 Flash_Chip() (JEDEC ID 로 고른 표 항목)
+   └─ bmp_gray.c    HAL 없음
+```
+
+- `uart_link.c` / `spi_flash.c` 는 `hspi2`·`htim3`·`huart2`·`gEvent` 같은 main.c 전역을 모른다. 초기화 때 받은 핸들과 알림 함수만 쓴다.
+- HAL 콜백은 main.c 에만 하나씩 있다. 모듈의 처리 함수는 받은 핸들이 자기 것이 아니면 바로 돌아온다 (같은 콜백에 다른 SPI/UART/TIM 을 더해도 됨).
+- `gEvent` 는 main.c 안의 `static`. 모듈은 ISR 에서 `Wake()` 를 불러 "할 일이 생김"만 알린다.
 
 ## 빌드와 실행
 
@@ -104,6 +123,7 @@ python3 pc/bmp_link.py test
 
 ```bash
 cd pc && clang -I../Core/Inc test_bmp_gray.c ../Core/Src/bmp_gray.c -o /tmp/t && /tmp/t
+cd pc && cc -Wall -Wextra -Werror -Isim -I../Core/Inc test_spi_flash.c ../Core/Src/spi_flash.c -o /tmp/tf && /tmp/tf
 ```
 
 ```bash
@@ -113,6 +133,7 @@ python3 pc/test_link_sim.py     # Go-Back-N, baud/SPI 전환, 블록 지우기, 
 
 `test_link_sim.py` 는 `Core/Src/uart_link.c`, `app.c`, `bmp_gray.c` 를 `pc/sim/` 의 HAL·플래시 대역과 함께
 PC 용 라이브러리로 빌드한다. 플래시 대역은 NOR 처럼 동작하고(지우지 않고 쓰면 값이 틀림) 쓰기·지우기 시간을 흉내 낸다.
+`spi_flash.c` 자체는 `test_spi_flash.c` 가 SPI·TIM 대역으로 확인한다 (보낸 명령 바이트, 타이머 ARR, WIP 확인 횟수).
 
 ## 통신 규약
 
@@ -152,6 +173,10 @@ PC 용 라이브러리로 빌드한다. 플래시 대역은 NOR 처럼 동작하
   `WREN → 64 KB 블록 지우기(D8h) → WIP 대기 → WREN → 페이지 쓰기(02h) → WIP 대기`
 - 64 KB 블록의 첫 페이지를 쓸 때만 그 블록을 지운다. 블록 시작부터 순서대로 쓰는 업로드에 맞춘 방식이라 시작 주소는 64 KB 정렬이어야 한다 (아니면 NACK).
   4 KB 섹터(20h, typ 45 ms × 16 = 720 ms) 대신 블록 한 번(typ 150 ms)으로 64 KB 당 지우기 시간이 약 1/5.
+- **칩 표**: JEDEC ID, 크기, 페이지·블록 크기, 지우기 명령, 대기 시간(typ / max / 확인 간격)은 `spi_flash.c` 의 `chips[]` 한곳에 있다.
+  `Flash_Init` 이 부팅 때 JEDEC ID 읽기를 시작하고, 끝나면 표에서 찾아 `Flash_Chip()` 을 정한다. ID 를 읽을 때마다(`'0''0'`) 다시 확인하므로
+  부팅 때 배선이 헐거웠어도 PC 의 `id` 한 번으로 복구된다. 표에 없는 ID 면 `Flash_Chip() == NULL`: 업로드·흑백은 NACK, ID 읽기와 SPI 클럭 변경은 된다.
+  `app.c` 의 블록 정렬·범위 검사는 표의 `block`, `size` 를 쓴다. 칩을 더하려면 표에 한 줄 추가 (페이지 256 B, 블록 2 의 거듭제곱, 대기 시간이 10 µs 틱 16 비트 타이머에 들어가야 받음).
 - **WIP 지연 폴링**: 데이터시트 typ 에 첫 확인, 이후 일정 간격, max 를 넘겨도 WIP 면 실패 (W25Q32JV: tPP typ 0.4 / max 3 ms, tBE2 typ 150 ms / max 2 s).
 
   | 작업 | 첫 확인 | 이후 간격 | 실패 판정 |
@@ -199,9 +224,9 @@ PC 용 라이브러리로 빌드한다. 플래시 대역은 NOR 처럼 동작하
 | 항목 | 크기 |
 |---|---|
 | `.data` | 12 B |
-| `.bss` | 59,900 B |
+| `.bss` | 59,940 B |
 | 힙 + 스택 최소 (`_Min_Heap_Size` 0x200 + `_Min_Stack_Size` 0x400) | 1,536 B |
-| **합계** | **61,448 B (60.0 KiB, 47 %)** — 남는 약 67 KiB 는 스택이 아래로 자랄 수 있는 자리 |
+| **합계** | **61,488 B (60.0 KiB, 47 %)** — 남는 약 67 KiB 는 스택이 아래로 자랄 수 있는 자리 |
 
 큰 버퍼:
 
@@ -222,5 +247,5 @@ PC 용 라이브러리로 빌드한다. 플래시 대역은 NOR 처럼 동작하
 - MCU → PC 방향은 재전송이 없다. 프레임이 빠지면 PC 가 번호 불일치로 중단한다.
 - 선로 속도의 한계 (8N1 = 10 bit/B): 115200 은 11.25 KiB/s (3 MB 에 4분 30초 이상), 921600 은 약 90 KiB/s (약 34초), 2 M 은 약 195 KiB/s.
   윈도우는 ACK 왕복 대기만 줄인다.
-- `test_link_sim.py` 의 플래시는 대역이라 `spi_flash.c`(실제 SPI·TIM3 상태 머신, WIP 시간)는 보드에서만 확인된다.
+- `test_link_sim.py` 의 플래시는 대역이다. `spi_flash.c` 의 상태 머신은 `test_spi_flash.c` 가 HAL 대역으로 확인하지만, 실제 SPI·DMA·TIM3 타이밍과 칩 응답은 보드에서만 확인된다.
 - 흑백 변환 중(`'0''9'` 전송 중)에는 다른 명령에 NACK 한다. 변환은 끝까지 가므로 끝난 뒤 다시 연결하면 된다.

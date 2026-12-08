@@ -3,7 +3,8 @@
  *
  * 프레임이 FRAME_TIMEOUT_MS 넘게 끊기면 RX 큐만 비운다 (응용 상태는 그대로: PC 가 재전송으로 복구).
  * baud: 부팅은 MX_USART2_UART_Init 값(115200). Link_SetBaud 로 바꾸면, 바꾼 뒤 LINK_REVERT_MS 동안
- * 유효한 수신 프레임도 송신도 없을 때 부팅 baud 로 돌아간다 (PC 가 사라져도 리셋 없이 다시 연결). */
+ * 유효한 수신 프레임도 송신도 없을 때 부팅 baud 로 돌아간다 (PC 가 사라져도 리셋 없이 다시 연결).
+ * HAL 콜백은 main.c 가 갖고 Link_RxEvent / Link_TxCplt / Link_Error 로 넘긴다 (자기 핸들이 아니면 무시). */
 #ifndef UART_LINK_H
 #define UART_LINK_H
 
@@ -17,7 +18,8 @@
 #endif
 #define LINK_LEN_MORE  0xFFFFu /* App_FrameLen: 앞부분이 더 와야 길이를 정할 수 있음 */
 
-HAL_StatusTypeDef Link_Start(UART_HandleTypeDef *huart);   /* DMA 수신 시작. 지금 baud 를 부팅 baud 로 기억 */
+/* DMA 수신 시작. 지금 baud 를 부팅 baud 로 기억. notify = 수신/송신 완료 때 (ISR 에서 불림, 플래그만 세울 것) */
+HAL_StatusTypeDef Link_Start(UART_HandleTypeDef *huart, void (*notify)(void));
 void     Link_Poll(void);                   /* main 루프: TX DMA 시작, 예약된 baud 전환/복귀 */
 uint8_t  Link_RxParse(void);                /* 큐에서 프레임 하나를 꺼내 App_Dispatch 로. 1 = 할 일 있었음 */
 
@@ -28,6 +30,11 @@ void     Link_Nack(uint8_t idx);
 uint8_t  Link_FrameAt(const uint8_t *h, uint16_t len);   /* h[0..len-1] 이 ETX/CHK 까지 맞는 프레임인가 */
 uint8_t  Link_BaudOk(uint32_t baud, uint8_t over8);       /* PCLK1 로 만들 수 있고 오차 <= 2 % 인가 */
 void     Link_SetBaud(uint32_t baud, uint8_t over8);      /* 보내던 프레임(예: ACK)을 다 보낸 뒤 전환 */
+
+/* main.c 의 HAL 콜백이 그대로 넘긴다 */
+void     Link_RxEvent(UART_HandleTypeDef *huart, uint16_t Size);   /* HAL_UARTEx_RxEventCallback */
+void     Link_TxCplt(UART_HandleTypeDef *huart);                   /* HAL_UART_TxCpltCallback */
+void     Link_Error(UART_HandleTypeDef *huart);                    /* HAL_UART_ErrorCallback */
 
 /* app.c 가 구현하는 훅 */
 /* 프레임 전체 길이. h = 프레임 앞 n 바이트 (h[0] = STX, h[1] = '0', h[2] = 채널, 3 <= n <= LINK_PEEK).

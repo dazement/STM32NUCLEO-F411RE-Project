@@ -1,5 +1,4 @@
 /* UART 링크 계층 - uart_link.h 참고 */
-#include "main.h"
 #include "uart_link.h"
 
 #define STX  0x02u
@@ -11,6 +10,7 @@
 #define FRAME_TIMEOUT_MS 200u
 
 static UART_HandleTypeDef *hu;
+static void (*notify)(void);
 static uint32_t bootBaud, bootOver, newBaud, newOver, lastAct;
 static uint8_t switchPending;
 
@@ -39,9 +39,12 @@ static uint16_t QueueCount(void)        { return (uint16_t)((rxQ.head - rxQ.tail
 static uint8_t  QueuePeek(uint16_t i)   { return rxQ.buf[(rxQ.tail + i) & (Q_SIZE - 1u)]; }
 static void     QueueDrop(uint16_t n)   { rxQ.tail = (uint16_t)((rxQ.tail + n) & (Q_SIZE - 1u)); }
 
-HAL_StatusTypeDef Link_Start(UART_HandleTypeDef *huart)
+static void Notify(void) { if (notify) notify(); }
+
+HAL_StatusTypeDef Link_Start(UART_HandleTypeDef *huart, void (*rxtx)(void))
 {
   hu = huart;
+  notify = rxtx;
   bootBaud = hu->Init.BaudRate;
   bootOver = hu->Init.OverSampling;
   return HAL_UARTEx_ReceiveToIdle_DMA(hu, rxDma, RXDMA_SIZE);
@@ -188,8 +191,8 @@ uint8_t Link_RxParse(void)
   return ok;
 }
 
-/* ---------- HAL 콜백 ---------- */
-void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
+/* ---------- main.c 의 HAL 콜백에서 넘어옴 ---------- */
+void Link_RxEvent(UART_HandleTypeDef *huart, uint16_t Size)
 {
   if (huart != hu) return;
   /* Size = circular 버퍼 안의 현재 위치(HT=256, TC=512, IDLE=그 사이).
@@ -201,17 +204,17 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
     }
     while (rxOld < Size) QueuePutByte(rxDma[rxOld++]);
   }
-  gEvent = 1;
+  Notify();
 }
 
-void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
+void Link_TxCplt(UART_HandleTypeDef *huart)
 {
   if (huart != hu) return;
   txBusy = 0;
-  gEvent = 1;
+  Notify();
 }
 
-void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+void Link_Error(UART_HandleTypeDef *huart)
 {
   if (huart != hu) return;
   /* DMA 수신 중엔 모든 UART 오류(ORE/FE/NE)가 수신을 멈춘다 → 다시 시작. 잃은 바이트는 PC 재전송으로 복구 */
@@ -220,5 +223,5 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
     HAL_UARTEx_ReceiveToIdle_DMA(hu, rxDma, RXDMA_SIZE);
   }
   if (huart->gState == HAL_UART_STATE_READY) txBusy = 0;   /* TX DMA 오류: 그 프레임은 버림 */
-  gEvent = 1;
+  Notify();
 }

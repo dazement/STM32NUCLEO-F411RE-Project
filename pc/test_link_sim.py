@@ -5,7 +5,7 @@
 프레임 손실, 깨진 바이트, 일부 바이트 손실(프레임이 짧아짐), 지연(PC 시간 초과보다 긴 것 포함)을 넣은 채
 upload → gray 를 돌린다. baud 전환('0''7')도: PC 와 MCU 의 baud 가 다르면 바이트가 깨진다.
 64 KB 블록 지우기 경계, 지우는 동안 프레임 대기, SPI 클럭 변경('0''6')과 배선 한계(빠른 클럭에서 읽기 깨짐),
-흑백 읽기 중 누적하는 Flash CRC(일치 / 플래시 1 B 변조 → 불일치)도 본다.
+흑백 읽기 중 누적하는 Flash CRC(일치 / 플래시 1 B 변조 → 불일치), 칩 표에 없는 JEDEC ID(NACK)도 본다.
 확인: 업로드가 끝나면 플래시 내용 == 파일, 흑백 결과 == gray_reference.
 
   python3 pc/test_link_sim.py            # cc(clang/gcc) 필요, 약 2분
@@ -33,7 +33,7 @@ REVERT_MS = 700         # 테스트용 LINK_REVERT_MS (보드는 5000)
 def build(d):
     lib = os.path.join(d, 'libsim.so')
     src = [os.path.join(HERE, 'sim/sim.c')] + [os.path.join(ROOT, 'Core/Src', f) for f in ('uart_link.c', 'app.c', 'bmp_gray.c')]
-    # pc/sim 을 먼저: main.h / stm32f4xx_hal.h 대역이 Core/Inc 의 진짜보다 먼저 잡힌다
+    # pc/sim 을 먼저: stm32f4xx_hal.h 대역이 먼저 잡힌다. spi_flash.c 대신 sim.c 의 Flash_* 대역
     subprocess.run([os.environ.get('CC', 'cc'), '-shared', '-fPIC', '-O1', '-Wall', '-Wextra', '-Werror', f'-DLINK_REVERT_MS={REVERT_MS}u',
                     '-I' + os.path.join(HERE, 'sim'), '-I' + os.path.join(ROOT, 'Core/Inc')] + src + ['-o', lib], check=True)
     return lib
@@ -485,6 +485,26 @@ def main():
         row = open(log, encoding='utf-8').read().splitlines()[-1].split(',')
         assert not ok and row[11] == 'FAIL' and row[12] == 'FAIL' and 'Flash CRC' in ','.join(row[13:]), row
         results.append(('flash CRC match/tamper', 8, 0, {'cases': ncrc + 1}, 0))
+
+        # 11) JEDEC ID 가 칩 표에 없음 (Flash_Chip() == NULL): ID 응답은 그대로, 업로드/흑백은 NACK, 플래시는 안 건드림.
+        #     칩을 알아보면(spi_flash.c 는 ID 를 읽을 때마다 다시 확인) 바로 정상
+        mcu = Mcu(lib, d)
+        port = LossySerial(mcu, random.Random(13))
+        mcu.c.sim_chip(0)
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert L.jedec_id(port) == L.JEDEC
+            for fn in (lambda: L.upload(port, bmp, 0x10000, 8, timeout=TIMEOUT), lambda: L.gray_recv(port, 0x10000, len(bmp))):
+                try:
+                    fn()
+                    assert False
+                except L.LinkError:
+                    pass
+            assert mcu.stat(0) == 0 and mcu.flash(0x10000, 16) == b'\xa5' * 16
+            mcu.c.sim_chip(1)
+            _, retx = L.upload(port, bmp, 0x10000, 8, timeout=TIMEOUT)
+            g, crc, n = L.gray_recv(port, 0x10000, len(bmp))
+        assert retx == 0 and g == L.gray_reference(bmp) and (crc, n) == L.flash_crc(bmp)
+        results.append(('unknown chip -> NACK', 8, 0, {}, 0))
 
     print(f'{"case":24} {"win":>3} {"retx":>5} {"sec":>5}  faults')
     for name, win, retx, s, dt in results:

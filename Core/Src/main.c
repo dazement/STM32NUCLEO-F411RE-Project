@@ -22,6 +22,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "uart_link.h"
+#include "spi_flash.h"
 #include "app.h"
 
 /* USER CODE END Includes */
@@ -55,7 +56,7 @@ DMA_HandleTypeDef hdma_usart2_rx;
 DMA_HandleTypeDef hdma_usart2_tx;
 
 /* USER CODE BEGIN PV */
-volatile uint8_t gEvent;
+static volatile uint8_t gEvent;   /* 모듈 알림(ISR)이 세움: main 이 이벤트를 놓친 채 __WFI() 로 잠들지 않게 */
 
 /* USER CODE END PV */
 
@@ -73,6 +74,7 @@ static void MX_TIM3_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+static void Wake(void) { gEvent = 1; }   /* spi_flash / uart_link 에 넘기는 완료 알림 */
 
 /* USER CODE END 0 */
 
@@ -112,7 +114,9 @@ int main(void)
   MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
   HAL_DBGMCU_EnableDBGSleepMode();   /* __WFI() 로 자는 동안에도 디버거 연결 유지 */
-  if (Link_Start(&huart2) != HAL_OK) Error_Handler();
+  /* 칩 확인(JEDEC ID 읽기)을 시작만 한다. 모르는 칩이어도 링크는 살아 있어 PC 가 id 로 확인 가능 */
+  if (Flash_Init(&hspi2, &htim3, SPI2_CS_GPIO_Port, SPI2_CS_Pin, Wake) != HAL_OK) Error_Handler();
+  if (Link_Start(&huart2, Wake) != HAL_OK) Error_Handler();
 
   /* USER CODE END 2 */
 
@@ -398,6 +402,14 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+/* HAL 콜백은 여기 한 곳에만. 각 모듈이 핸들을 보고 자기 것만 처리한다 */
+void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size) { Link_RxEvent(huart, Size); }
+void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)     { Link_TxCplt(huart); }
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)      { Link_Error(huart); }
+void HAL_SPI_TxCpltCallback(SPI_HandleTypeDef *hspi)        { Flash_SpiTxCplt(hspi); }
+void HAL_SPI_TxRxCpltCallback(SPI_HandleTypeDef *hspi)      { Flash_SpiTxRxCplt(hspi); }
+void HAL_SPI_ErrorCallback(SPI_HandleTypeDef *hspi)         { Flash_SpiError(hspi); }
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) { Flash_TimElapsed(htim); }
 
 /* USER CODE END 4 */
 

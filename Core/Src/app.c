@@ -20,7 +20,7 @@ static uint8_t pageFull[PAGE_RING], pageW, pageR, pageWriting;
 
 enum { RB_IDLE, RB_HDR, RB_ROWS };
 /* reading: 0 없음, 1 행, 2 aux 조각. pos = CRC 에 넣은 바이트 수(= 파일 오프셋), len4 = CRC 범위(4 의 배수) */
-static struct { uint8_t state, reading; uint16_t idx; uint32_t base, next, conv, pos, len4, auxLen, crc; BmpInfo bi; } rb;
+static struct { uint8_t state, reading; uint16_t idx; uint32_t base, size, next, conv, pos, len4, auxLen, crc; BmpInfo bi; } rb;
 /* 행 버퍼: 파일 오프셋과 메모리 주소의 4 B 정렬을 맞추려고 (off & 3) 만큼 밀어서 읽는다 → 최대 +3.
  * 한 행 크기를 4 의 배수(+4)로 해야 row[1] 도 4 B 정렬에서 시작한다 (+3 이면 row[1] 이 어긋남) */
 #define ROW_BUF (FLASH_HDR + ROW_MAX + 4u)
@@ -97,12 +97,14 @@ static uint8_t IsLastDup(const uint8_t *f)
 static uint8_t Ch8Start(const uint8_t *f)
 {
   uint32_t addr = Be32(f + 6), size = Be32(f + 10);
+  const FlashChip *c = Flash_Chip();
 
   if (rb.state || idPending) { Link_Nack(f[5]); return 1; }
   if (pageWriting) return 0;   /* 취소된 쓰기가 끝날 때까지 프레임을 큐에 둔다 */
-  /* 64 KB 블록 정렬. 블록 첫 페이지마다 그 블록 전체를 지우므로 지워지는 범위는 addr ~ (addr+size 를 블록 단위로 올림).
-   * addr 이 블록 정렬이고 FLASH_BYTES 가 블록의 배수라(spi_flash.c _Static_assert) size <= FLASH_BYTES - addr 이면 그 범위도 플래시 안 */
-  if (f[4] != 0x31u || f[5] != 0u || (addr & (FLASH_BLOCK - 1u)) || addr >= FLASH_BYTES || size == 0u || size > FLASH_BYTES - addr) {
+  /* 블록(W25Q32: 64 KB) 정렬. 블록 첫 페이지마다 그 블록 전체를 지우므로 지워지는 범위는 addr ~ (addr+size 를 블록 단위로 올림).
+   * addr 이 블록 정렬이고 칩 크기가 블록의 배수라(spi_flash.c Match 가 확인) size <= c->size - addr 이면 그 범위도 플래시 안.
+   * 모르는 칩(c == NULL)이면 NACK */
+  if (!c || f[4] != 0x31u || f[5] != 0u || (addr & (c->block - 1u)) || addr >= c->size || size == 0u || size > c->size - addr) {
     Link_Nack(f[5]);
     return 1;
   }
@@ -203,12 +205,14 @@ static void RbFail(void)
 static uint8_t Ch9Func(const uint8_t *f)
 {
   uint32_t len = Be32(f + 7);
+  const FlashChip *c = Flash_Chip();
 
   NewSession();
   if (rb.state || idPending) { Link_Nack('9'); return 1; }
   if (Flash_Busy()) return 0;
   rb.base = Be32(f + 3);
-  if (rb.base > FLASH_BYTES - BMP_HDR || len > FLASH_BYTES - rb.base - 3u || (len && len < BMP_HDR)
+  rb.size = c ? c->size : 0u;                /* 모르는 칩이면 0 → 아래에서 NACK */
+  if (rb.size < BMP_HDR || rb.base > rb.size - BMP_HDR || len > rb.size - rb.base - 3u || (len && len < BMP_HDR)
       || Flash_Read(rb.base, row[0], BMP_HDR) != HAL_OK) { Link_Nack('9'); return 1; }
   rb.len4 = (len + 3u) & ~3u;                /* 0 이면 헤더를 읽은 뒤 픽셀 끝으로 정함 */
   rb.state = RB_HDR;
@@ -237,9 +241,9 @@ static uint8_t RbStep(void)
     rb.state = RB_IDLE;
     if (Flash_Error() || Bmp_Parse(row[0] + FLASH_HDR, &rb.bi) != 0 || rb.bi.strideIn > ROW_MAX) { Link_Nack('9'); return 1; }
     dataEnd = (uint64_t)rb.bi.off + rb.bi.strideIn * rb.bi.rows;   /* off 는 파일 값이라 64 비트로 */
-    if (rb.len4 == 0u) rb.len4 = dataEnd > FLASH_BYTES ? FLASH_BYTES + 4u : ((uint32_t)dataEnd + 3u) & ~3u;   /* 범위 밖이면 아래에서 NACK */
+    if (rb.len4 == 0u) rb.len4 = dataEnd > rb.size ? rb.size + 4u : ((uint32_t)dataEnd + 3u) & ~3u;   /* 범위 밖이면 아래에서 NACK */
     /* 행 크기가 4 의 배수여야 모든 행이 같은 정렬(off & 3)로 시작해 CRC 워드를 행 버퍼에서 바로 넣을 수 있다 */
-    if ((rb.bi.strideIn & 3u) || dataEnd > rb.len4 || rb.len4 > FLASH_BYTES - rb.base) { Link_Nack('9'); return 1; }
+    if ((rb.bi.strideIn & 3u) || dataEnd > rb.len4 || rb.len4 > rb.size - rb.base) { Link_Nack('9'); return 1; }
     Link_Ack('9');
     __HAL_CRC_DR_RESET(&hcrc);
     rb.pos = 0;
