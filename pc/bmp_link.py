@@ -13,6 +13,7 @@ run 은 흑백 결과와 함께 MCU 가 플래시에서 계산한 원본 CRC(STM
 
 baud: 보드는 115200 으로 부팅한다. 모든 명령은 115200 으로 연결을 확인한 뒤 '0''7' 로 --baud(기본 921600)로
 바꾸고, 끝나면 115200 으로 되돌린다. 2 Mbaud 등은 --over8 (USART oversampling 8) 로도 쓸 수 있다.
+run --gray-baud: 업로드는 --baud 로, 끝나면 '0''7' 로 --gray-baud 로 바꿔 흑백을 받는다 (예: --baud 2000000 --gray-baud 1000000).
 SPI: 보드는 6.25 MHz 로 부팅한다. --spi 6.25/12.5/25 를 '0''6' 으로 바꾸고 JEDEC ID 로 확인, 끝나면 6.25 로.
 
 Windows 는 PORT 자리에 COM5 처럼 (장치 관리자 → 포트 → STLink Virtual COM Port).
@@ -44,7 +45,7 @@ BOOT_SPI = 6.25
 JEDEC = b'\xef\x40\x16'                             # W25Q32
 WINDOW_MAX = 64                                      # 펌웨어 RX 큐 32 KB 에 262 B 프레임 64 개(16.8 KB)는 넉넉히 들어감
 RESULTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'results')
-CSV_FIELDS = ['time', 'label', 'baud', 'spi', 'window', 'file', 'bytes', 'upload_s', 'retx', 'gray_s', 'total_s', 'flash_crc', 'result', 'note']
+CSV_FIELDS = ['time', 'label', 'baud', 'gray_baud', 'spi', 'window', 'file', 'bytes', 'upload_s', 'retx', 'gray_s', 'total_s', 'flash_crc', 'result', 'note']
 
 
 class LinkError(Exception):
@@ -418,8 +419,11 @@ def log_csv(path, row):
         w.writerow(row)
 
 
-def run(port, path, addr, baud, label, out, csv_path, window=8, timeout=3.0, spi=BOOT_SPI):
-    """upload → gray → 비교. 구간 시간을 출력하고 csv 에 한 줄 추가. PASS 면 True."""
+def run(port, path, addr, baud, label, out, csv_path, window=8, timeout=3.0, spi=BOOT_SPI, gray_baud=None):
+    """upload → gray → 비교. 구간 시간을 출력하고 csv 에 한 줄 추가. PASS 면 True.
+    gray_baud 를 주면 업로드가 끝난 뒤 '0''7' 로 그 baud(OVER16)로 바꿔 흑백을 받는다.
+    전환 시간(ACK + 새 baud 확인)은 upload/gray 어느 쪽에도 넣지 않고 total 에만 들어간다."""
+    gray_baud = gray_baud or baud
     data = open(path, 'rb').read()
     ref = gray_reference(data)                       # 몇 분짜리 업로드 전에 입력부터 확인
     si = bmp_info(data)[4]
@@ -431,6 +435,8 @@ def run(port, path, addr, baud, label, out, csv_path, window=8, timeout=3.0, spi
     t0 = time.perf_counter()
     try:
         t_up, retx = upload(port, data, addr, window, timeout)
+        if gray_baud != port.baudrate:
+            set_baud(port, gray_baud)
         t = time.perf_counter()
         got, crc, n = gray_recv(port, addr, len(data))
         t_gray = time.perf_counter() - t
@@ -449,13 +455,14 @@ def run(port, path, addr, baud, label, out, csv_path, window=8, timeout=3.0, spi
 
     fmt = lambda v: '-' if v is None else f'{v:.2f}'
     rate = lambda n, v: '' if not v else f'  ({n / 1024 / v:.2f} KiB/s)'
-    print(f'--- {label} @ {baud} baud, SPI {spi:g} MHz, window {window}, {os.path.basename(path)} {len(data)} B ---')
+    bauds = f'{baud}' if gray_baud == baud else f'upload {baud} / gray {gray_baud}'
+    print(f'--- {label} @ {bauds} baud, SPI {spi:g} MHz, window {window}, {os.path.basename(path)} {len(data)} B ---')
     print(f'upload : {fmt(t_up)} s{rate(len(data), t_up)}' + ('' if retx is None else f'  재전송 {retx}'))
     print(f'gray   : {fmt(t_gray)} s{rate(len(ref), t_gray)}')
     print(f'total  : {total:.2f} s')
     print(f'flash  : CRC {crc_res}' + (f'  ({crc_note})' if crc_note else ''))
     print(f'result : {result}' + (f'  {note}' if note else f'  ({out} == PC 기준값, {len(ref)} B)'))
-    log_csv(csv_path, [datetime.datetime.now().isoformat(timespec='seconds'), label, baud, f'{spi:g}', window, os.path.basename(path),
+    log_csv(csv_path, [datetime.datetime.now().isoformat(timespec='seconds'), label, baud, gray_baud, f'{spi:g}', window, os.path.basename(path),
                        len(data), fmt(t_up), '-' if retx is None else retx, fmt(t_gray), f'{total:.2f}', crc_res, result, note])
     print(f'기록: {csv_path}')
     return ok
@@ -539,12 +546,23 @@ def selftest():
             assert not run(FakeMcu(corrupt=True), src, 0, 115200, 'bad', out, log)
             assert not run(FakeMcu(nack=True), src, 0, 115200, 'nack', out, log)
             assert not run(FakeMcu(crc_bad=True), src, 0, 115200, 'crc', out, log)
+            f = FakeMcu(baudrate=2000000)                # 업로드 2 Mbaud → '0''7' → 흑백 1 Mbaud
+            assert run(f, src, 0, 2000000, 'split', out, log, gray_baud=1000000)
+            assert f.bauds == [1000000] and f.baudrate == 1000000 and f.gray_baud == 1000000
+            f = FakeMcu(baudrate=2000000, baud_nack=True)   # 전환 거부 → 흑백 받지 않고 FAIL
+            assert not run(f, src, 0, 2000000, 'splitnack', out, log, gray_baud=1000000)
+            assert f.gray_baud is None and f.baudrate == 2000000
         assert open(out, 'rb').read() == gray_reference(make_bmp(41, 7, px))   # 마지막(crc_bad)은 흑백은 맞음
         rows = list(csv.reader(open(log, encoding='utf-8')))
-        assert rows[0] == CSV_FIELDS and [r[1] for r in rows[1:]] == ['ok', 'bad', 'nack', 'crc']
-        assert [r[12] for r in rows[1:]] == ['PASS', 'FAIL', 'FAIL', 'FAIL'] and rows[3][13].startswith('MCU NACK')
-        assert [r[11] for r in rows[1:]] == ['PASS', 'PASS', '-', 'FAIL'] and 'Flash CRC' in rows[4][13]
-        assert rows[1][9] != '-' and rows[3][9] == '-' and rows[1][4] == '8' and rows[1][8] == '0' and rows[1][3] == '6.25'
+        c = {k: i for i, k in enumerate(CSV_FIELDS)}
+        assert rows[0] == CSV_FIELDS and [r[1] for r in rows[1:]] == ['ok', 'bad', 'nack', 'crc', 'split', 'splitnack']
+        assert [r[c['result']] for r in rows[1:]] == ['PASS', 'FAIL', 'FAIL', 'FAIL', 'PASS', 'FAIL'] and rows[3][c['note']].startswith('MCU NACK')
+        assert [r[c['flash_crc']] for r in rows[1:]] == ['PASS', 'PASS', '-', 'FAIL', 'PASS', '-'] and 'Flash CRC' in rows[4][c['note']]
+        assert rows[1][c['gray_s']] != '-' and rows[3][c['gray_s']] == '-' and rows[1][c['window']] == '8'
+        assert rows[1][c['retx']] == '0' and rows[1][c['spi']] == '6.25'
+        assert rows[1][c['baud']] == rows[1][c['gray_baud']] == '115200'
+        assert rows[5][c['baud']] == '2000000' and rows[5][c['gray_baud']] == '1000000' and rows[5][c['gray_s']] != '-'
+        assert rows[6][c['upload_s']] != '-' and rows[6][c['gray_s']] == '-' and 'baud 1000000' in rows[6][c['note']]
     print('self-test OK')
 
 
@@ -566,11 +584,17 @@ def make_bmp(w, h, px, gap=b'', tail=b''):
 
 class FakeMcu:
     """펌웨어 프로토콜(Ch8 업로드, Ch9 흑백)을 흉내 내는 가짜 포트. 변환은 gray_reference 로 하므로
-    통신/시간/CSV 경로를 확인하는 용도. corrupt 는 픽셀 1 B 를 틀리게, nack 은 gray 요청을 거부, crc_bad 는 CRC 를 틀리게."""
+    통신/시간/CSV 경로를 확인하는 용도. corrupt 는 픽셀 1 B 를 틀리게, nack 은 gray 요청을 거부, crc_bad 는 CRC 를 틀리게.
+    '0''7' baud 전환은 요청을 bauds 에 적고 ACK (baud_nack 이면 NACK), '0''0' 은 JEDEC ID.
+    gray_baud = '0''9' 를 받았을 때의 PC 쪽 baudrate (전환 뒤에 흑백을 요청했는지 확인용)."""
 
-    def __init__(self, corrupt=False, nack=False, crc_bad=False):
+    def __init__(self, corrupt=False, nack=False, crc_bad=False, baudrate=115200, baud_nack=False):
         self.flash, self.rx, self.dl = bytearray(b'\xff' * 0x10000), bytearray(), None
         self.corrupt, self.nack, self.crc_bad = corrupt, nack, crc_bad
+        self.baudrate, self.baud_nack, self.bauds, self.gray_baud = baudrate, baud_nack, [], None
+
+    def flush(self):
+        pass
 
     def reset_input_buffer(self):
         self.rx.clear()
@@ -596,7 +620,13 @@ class FakeMcu:
             self.rx += frame(bytes([ACK, p[2]]))
             if self.left == 0:
                 self.dl = None
+        elif p[:2] == b'07':                                         # baud 전환: Baud[4] Over8
+            self.bauds.append(int.from_bytes(p[2:6], 'big'))
+            self.rx += frame(bytes([NACK if self.baud_nack else ACK, ord('7')]))
+        elif p[:2] == b'00':
+            self.rx += frame(b'00' + JEDEC)
         elif p[:2] == b'09':
+            self.gray_baud = self.baudrate
             if self.nack:
                 self.rx += frame(bytes([NACK, ord('9')]))
                 return
@@ -624,7 +654,7 @@ def command(a, port):
         stem = os.path.splitext(os.path.basename(a.file))[0]
         out = a.out or os.path.join(RESULTS, stem + '_gray.bmp')
         os.makedirs(os.path.dirname(out) or '.', exist_ok=True)
-        if not run(port, a.file, a.addr, a.baud, a.label or stem, out, a.csv, a.window, spi=a.spi):
+        if not run(port, a.file, a.addr, a.baud, a.label or stem, out, a.csv, a.window, spi=a.spi, gray_baud=a.gray_baud):
             sys.exit(1)
 
 
@@ -636,6 +666,7 @@ def main():
     ap.add_argument('--addr', type=lambda s: int(s, 0), default=0, help='플래시 시작 주소, 64 KB 정렬 (예: 0x10000)')
     ap.add_argument('--baud', type=int, default=921600, help=f'연결 뒤 바꿀 baud (부팅은 {BOOT_BAUD})')
     ap.add_argument('--over8', action='store_true', help='USART oversampling 8 (예: 2000000)')
+    ap.add_argument('--gray-baud', type=int, help='run: 업로드 뒤 이 baud(OVER16)로 바꿔 흑백 수신 (기본: --baud 그대로)')
     ap.add_argument('--spi', type=float, default=BOOT_SPI, choices=sorted(SPI_DIV), help='SPI2 클럭 MHz (부팅 6.25)')
     ap.add_argument('--window', type=int, default=8, help=f'upload/run: ACK 없이 보낼 최대 프레임 수 (1..{WINDOW_MAX}, 1 = stop-and-wait)')
     ap.add_argument('--label', help='run: csv 에 남길 이름 (기본: 파일 이름)')

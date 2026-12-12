@@ -79,6 +79,7 @@ python3 pc/bmp_link.py /dev/cu.usbmodemXXXX id              # 배선 확인: JED
 python3 pc/bmp_link.py /dev/cu.usbmodemXXXX upload in.bmp   # PC → 플래시
 python3 pc/bmp_link.py /dev/cu.usbmodemXXXX gray out.bmp    # 플래시 → 흑백 변환 → PC
 python3 pc/bmp_link.py /dev/cu.usbmodemXXXX run in.bmp --label 921k-w8   # 측정·검증 (기본 921600, window 8)
+python3 pc/bmp_link.py /dev/cu.usbmodemXXXX run in.bmp --baud 2000000 --gray-baud 1000000   # 업로드 2 M, 흑백 1 M
 ```
 
 `run` 은 upload → gray 를 이어서 하고 다음을 한다.
@@ -86,7 +87,7 @@ python3 pc/bmp_link.py /dev/cu.usbmodemXXXX run in.bmp --label 921k-w8   # 측�
 - 받은 흑백 BMP 를 PC 에서 같은 식(`bmp_gray.c` 와 같은 계산)으로 만든 기준값과 바이트 단위로 비교
 - **Flash CRC**: MCU 가 흑백 변환 중 플래시의 원본을 STM32 CRC 장치로 누적해 보낸 값과, PC 가 파일로 같은 계산을 한 값을 비교
 - 둘 다 맞아야 result PASS
-- `pc/results/timings.csv` 에 `time, label, baud, spi, window, file, bytes, upload_s, retx, gray_s, total_s, flash_crc, result, note` 한 줄 추가 (통신 실패도 FAIL 로 기록)
+- `pc/results/timings.csv` 에 `time, label, baud, gray_baud, spi, window, file, bytes, upload_s, retx, gray_s, total_s, flash_crc, result, note` 한 줄 추가 (통신 실패도 FAIL 로 기록)
 - 받은 파일은 `pc/results/<이름>_gray.bmp` (`--out` 으로 변경)
 
 - Windows 는 포트 자리에 `COM5` 처럼 쓴다 (장치 관리자 → 포트 → STLink Virtual COM Port).
@@ -95,6 +96,8 @@ python3 pc/bmp_link.py /dev/cu.usbmodemXXXX run in.bmp --label 921k-w8   # 측�
   끝나면 6.25 MHz 로 되돌린다. 브레드보드에서는 `id` 와 `run` PASS 로 클럭마다 확인할 것.
 - `--baud` (기본 921600): 보드는 늘 115200 으로 부팅한다. 명령마다 PC 가 115200 으로 연결을 확인하고 `'0''7'` 로 `--baud` 로 바꾼 뒤
   새 baud 에서 다시 확인하고, 끝나면 115200 으로 되돌린다. 펌웨어를 다시 굽지 않고 한 펌웨어로 속도를 비교할 수 있다.
+- `--gray-baud` (run): 업로드는 `--baud` 로 하고, 끝나면 `'0''7'` 로 이 baud(OVER16)로 바꾼 뒤 흑백을 받는다. 생략하면 `--baud` 그대로.
+  전환(ACK + 새 baud 에서 ID 확인) 시간은 upload_s / gray_s 에 넣지 않고 total_s 에만 들어간다. 전환이 거부되면 흑백을 받지 않고 FAIL.
 - `--over8`: USART oversampling 8 로 전환 (oversampling 16 의 한계 3.125 Mbaud 를 넘길 때). 아래 오차 표 참고.
 - 보드가 다른 baud 에 남아 있으면(PC 프로그램이 중간에 죽은 경우) 보드가 5초 뒤 115200 으로 돌아오므로, PC 는 기다렸다가 다시 연결한다.
 

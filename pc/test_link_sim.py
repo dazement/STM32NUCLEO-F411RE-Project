@@ -381,9 +381,27 @@ def main():
         finally:
             L.gray_recv = real_recv
         assert ok and open(out, 'rb').read() == L.gray_reference(bmp)
+        c = {k: i for i, k in enumerate(L.CSV_FIELDS)}
         row = open(log, encoding='utf-8').read().splitlines()[1].split(',')
-        assert row[2] == '921600' and row[3] == '6.25' and row[4] == '8' and row[11] == 'PASS' and row[12] == 'PASS' and mcu.baud() == 921600, row
-        results.append(('run (gray via app.c)', 8, int(row[8]), dict(port.stats), 0))
+        assert (row[c['baud']] == row[c['gray_baud']] == '921600' and row[c['spi']] == '6.25' and row[c['window']] == '8'
+                and row[c['flash_crc']] == 'PASS' and row[c['result']] == 'PASS' and mcu.baud() == 921600), row
+        results.append(('run (gray via app.c)', 8, int(row[c['retx']]), dict(port.stats), 0))
+
+        # 5b) run --gray-baud: 업로드 2 Mbaud → '0''7' → 흑백 1 Mbaud (실제 uart_link.c 전환). baud 가 어긋나면 바이트가 깨져 FAIL
+        mcu = Mcu(lib, d)
+        port = LossySerial(mcu, random.Random(55))
+        with contextlib.redirect_stdout(io.StringIO()):
+            L.connect(port, 2000000)
+            assert mcu.baud() == 2000000
+            ok = L.run(port, src, 0x10000, 2000000, 'split', out, log, window=8, timeout=TIMEOUT, gray_baud=1000000)
+        assert ok and open(out, 'rb').read() == L.gray_reference(bmp) and mcu.baud() == 1000000 and port.baudrate == 1000000
+        assert port.stats['baud_garbled'] == 0, port.stats
+        row = open(log, encoding='utf-8').read().splitlines()[-1].split(',')
+        assert row[c['baud']] == '2000000' and row[c['gray_baud']] == '1000000' and row[c['result']] == 'PASS', row
+        with contextlib.redirect_stdout(io.StringIO()):
+            L.disconnect(port)
+        assert mcu.baud() == 115200
+        results.append(('run upload 2M / gray 1M', 8, int(row[c['retx']]), dict(port.stats), 0))
 
         # 7) 64 KB 블록 지우기 경계: 0x50000 부터 2 블록 + 300 B → 블록 3 개를 각 첫 페이지에서 한 번씩 지움
         B = L.FLASH_BLOCK
@@ -512,7 +530,8 @@ def main():
         finally:
             L.gray_recv = real_recv
         row = open(log, encoding='utf-8').read().splitlines()[-1].split(',')
-        assert not ok and row[11] == 'FAIL' and row[12] == 'FAIL' and 'Flash CRC' in ','.join(row[13:]), row
+        assert (not ok and row[c['flash_crc']] == 'FAIL' and row[c['result']] == 'FAIL'
+                and 'Flash CRC' in ','.join(row[c['note']:])), row
         results.append(('flash CRC match/tamper', 8, 0, {'cases': ncrc + 1}, 0))
 
         # 11) JEDEC ID 가 칩 표에 없음 (Flash_Chip() == NULL): ID 응답은 그대로, 업로드/흑백은 NACK, 플래시는 안 건드림.
